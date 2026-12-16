@@ -2,6 +2,7 @@
 
 **A unified, browser-based Edge AI & Embedded Vision IDE for the Seeed Studio Grove Vision AI Module V2 (Himax WiseEye2 HX6538 + Arm Ethos-U55 NPU) paired with the Seeed Studio XIAO ESP32S3.**
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Muhammad-Yunus/Grove-Vision-Studio/blob/main/Grove_Vision_Studio_Colab_Runtime.ipynb)
 [![React 19](https://img.shields.io/badge/React-19-0078D4?style=flat-square&logo=react&logoColor=white)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Vite](https://img.shields.io/badge/Vite-8.3-646CFF?style=flat-square&logo=vite&logoColor=white)](https://vite.dev/)
@@ -202,9 +203,12 @@ flowchart LR
 ## How to Deploy
 
 ### Option A: Google Colab T4 GPU + ngrok (Recommended for Training & WebSerial)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Muhammad-Yunus/Grove-Vision-Studio/blob/main/Grove_Vision_Studio_Colab_Runtime.ipynb)
+
 WebSerial (`navigator.serial`) requires an HTTPS origin when accessed remotely. The included [`Grove_Vision_Studio_Colab_Runtime.ipynb`](Grove_Vision_Studio_Colab_Runtime.ipynb) notebook provisions everything inside a free Google Colab T4 GPU runtime:
 
-1. Upload or clone this repository into Google Colab (select **Runtime -> Change runtime type -> T4 GPU**).
+1. Click **Open in Colab** above (or upload/clone this repository into Google Colab and select **Runtime -> Change runtime type -> T4 GPU**).
 2. Open **`Grove_Vision_Studio_Colab_Runtime.ipynb`** and set your `NGROK_AUTHTOKEN` (plus optional `DB_*`, `RUSTFS_*`, and `GEMINI_API_KEY` values).
 3. Run the notebook cells sequentially:
    - Installs **Node.js 22** and runs `npm install --legacy-peer-deps`
