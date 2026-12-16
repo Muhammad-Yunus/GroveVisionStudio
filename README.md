@@ -1,11 +1,222 @@
-<div align="center">
+# Grove Vision Studio
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+**A unified, browser-based Edge AI & Embedded Vision IDE for the Seeed Studio Grove Vision AI Module V2 (Himax WiseEye2 HX6538 + Arm Ethos-U55 NPU) paired with the Seeed Studio XIAO ESP32S3.**
 
-  <h1>Built with AI Studio</h2>
+[![React 19](https://img.shields.io/badge/React-19-0078D4?style=flat-square&logo=react&logoColor=white)](https://react.dev/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Vite](https://img.shields.io/badge/Vite-8.3-646CFF?style=flat-square&logo=vite&logoColor=white)](https://vite.dev/)
+[![Fluent UI v9](https://img.shields.io/badge/Fluent%20UI-v9-0078D4?style=flat-square)](https://react.fluentui.dev/)
+[![Target MCU](https://img.shields.io/badge/Target-XIAO%20ESP32S3%20%2B%20HX6538-0F766E?style=flat-square&logo=espressif&logoColor=white)](https://wiki.seeedstudio.com/grove_vision_ai_v2/)
+[![SSCMA & Vela](https://img.shields.io/badge/Edge%20ML-Seeed%20SSCMA%20%2B%20Ethos--U55%20Vela-107C10?style=flat-square)](https://github.com/Seeed-Studio/ModelAssistant)
+[![Colab T4 Runtime](https://img.shields.io/badge/Runtime-Google%20Colab%20T4%20%2B%20ngrok-F9AB00?style=flat-square&logo=googlecolab&logoColor=white)](./Grove_Vision_Studio_Colab_Runtime.ipynb)
+[![PostgreSQL + Drizzle](https://img.shields.io/badge/DB-PostgreSQL%20%2B%20Drizzle%20ORM-4169E1?style=flat-square&logo=postgresql&logoColor=white)](https://orm.drizzle.team/)
+[![RustFS S3](https://img.shields.io/badge/Storage-RustFS%20S3-D97706?style=flat-square)](https://rustfs.com/)
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+---
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Screenshots
 
-</div>
+### Main Workbench — Node Block Editor & Hardware Digital Twin
+Visual pipeline builder with **22 ESP32-S3 compilable nodes**, **10 ready-to-deploy presets**, an interactive Front/Back **Grove Vision AI V2 + XIAO ESP32S3 + OV5647** pinout digital twin, and live WebSerial video/telemetry controls.
+
+![Grove Vision Studio Block Editor View](docs/main-block-editor.png)
+
+### Arduino C++17 Code View (1:1 Deterministic Sync)
+Light-themed Monaco C++17 code view deterministically synchronized with the node graph, generating real `Seeed_Arduino_SSCMA.h`, `WiFi.h`, `WebServer.h`, `ESPmDNS.h`, `ESP32Servo.h`, `SD.h`, IoU tracker, tripwire line counter, and HTML5 Canvas overlay sketches ready for `arduino-cli` compilation.
+
+![Grove Vision Studio Code View](docs/main-code-view.png)
+
+### Train ML — End-to-End SSCMA + Ethos-U55 Vela Pipeline
+Four-stage embedded vision training workflow powered by **Seeed-Studio/ModelAssistant (SSCMA)** and **Arm Ethos-U Vela**: (1) USB Frame Acquisition & Bounding-Box Annotation (COCO JSON), (2) ModelAssistant Config (`Swift-YOLO`, `FOMO`, `MobileNetV2`, `Pose`), (3) Training + Pruning + INT8 PTQ/QAT, and (4) `vela` compilation + browser **XMODEM-1K** `.tflite` flashing.
+
+![Grove Vision Studio Model Training View](docs/training-model-view.png)
+
+---
+
+## Key Capabilities
+
+- **22 Compilable Node Blocks across 5 Categories**:
+  - *Sources*: `Camera OV5647 Input`
+  - *AI & Edge ML*: `YOLO-Swift Object Detector`, `FOMO Centroid Detector`, `Pose / Point Estimation`, `Image Classification`
+  - *Transport & Protocols*: `SSCMA UART Client`, `SSCMA I2C Client`
+  - *Tracking, Counting & Logic*: `Class & Score Filter`, `ROI Zone Intrusion`, `Object Tracker (IoU + ID)`, `Object Counter & Tripwire`, `Debounce / Hysteresis Gate`
+  - *XIAO ESP32S3 & Web*: `WiFi AP / Station`, `mDNS (.local Discovery)`, `XIAO ESP32S3 WebServer`, `Web Preview Canvas Drawer`, `PWM Servo Pan Tracker`, `LED / Buzzer Alert`, `GPIO Relay / Pin Trigger`, `microSD CSV Logger`, `USB Serial Telemetry (JSON)`, `HTTP Webhook Alert`
+- **10 Built-in Project Presets**:
+  `YOLO-Swift`, `Object Tracking & Counting`, `ROI Smart Surveillance`, `Auto Pan-Tilt Gimbal`, `People Flow + SD Audit`, `Factory Defect Webhook`, `LAN Vision Station (.local)`, `FOMO Tiny Object`, `Pose Keypoints`, `Edge Image Classifier`.
+- **Direct Browser Hardware Control (WebSerial)**:
+  - Live `AT+INVOKE` stream decoding (`240x240` JPEG frame + bounding boxes, keypoints, classes, NPU perf latency) with threshold sliders (`AT+TSCORE`, `AT+TIOU`).
+  - Browser-native **XMODEM-1K** `.tflite` Vela model flashing directly to the Himax WiseEye2 HX6538.
+  - Browser-native **`esptool-js`** firmware flashing (`bootloader.bin`, `partitions.bin`, `sketch.ino.bin`) directly to the XIAO ESP32S3.
+
+---
+
+## Project Structure
+
+```text
+grove-vision-studio/
+├── docs/                                    # Real application screenshots for documentation
+│   ├── main-block-editor.png
+│   ├── main-code-view.png
+│   └── training-model-view.png
+├── server/                                  # Express backend services & Python ML worker
+│   ├── db.ts                                # PostgreSQL (pg) + Drizzle ORM + local JSON fallback
+│   ├── gemini.ts                            # Server-side @google/genai assistant integration
+│   ├── schema.ts                            # Server DB schema definitions
+│   ├── storage.ts                           # RustFS S3-compatible client + local mirror fallback
+│   └── workers/
+│       └── train_sscma.py                   # Real SSCMA training, pruning, TFLite INT8 & Vela compiler
+├── src/                                     # React 19 + TypeScript + Fluent UI v9 frontend
+│   ├── codegen/
+│   │   └── arduinoGenerator.ts              # 22 node generators, 10 presets & validator
+│   ├── components/
+│   │   ├── AiAssistantDrawer.tsx            # Optional node/AT-command engineering helper
+│   │   ├── BottomConsole.tsx                # System Log, Serial Monitor, Build, Colab Worker tabs
+│   │   ├── CodeEditorPane.tsx               # Light-theme Monaco C++17 editor + arduino-cli trigger
+│   │   ├── DeviceDigitalTwin.tsx            # Interactive Front/Back Grove V2 + XIAO S3 + OV5647 twin
+│   │   ├── NodeFlowEditor.tsx               # White dot-grid @xyflow/react v13 node canvas
+│   │   ├── RightDebugPane.tsx               # WebSerial live video/detection HUD & node inspector
+│   │   └── TrainMlWorkspace.tsx             # 4-step COCO annotation -> SSCMA -> Vela pipeline
+│   ├── db/
+│   │   ├── drizzle.config.ts                # Drizzle Kit configuration
+│   │   └── schema.ts                        # PostgreSQL schema (projects, datasets, builds, jobs)
+│   ├── hardware/
+│   │   ├── espFlasher.ts                    # esptool-js XIAO ESP32S3 USB flashing
+│   │   ├── sscmaSerial.ts                   # WebSerial SSCMA AT-protocol client & ESP monitor
+│   │   └── xmodemFlasher.ts                 # XMODEM-1K .tflite flasher for Grove Vision V2
+│   ├── types/
+│   │   └── studio.ts                        # Shared TypeScript interfaces
+│   ├── App.tsx                              # 4-pane Fluent Blue workbench shell
+│   ├── index.css                            # Tailwind CSS v4 + light React Flow styling
+│   └── main.tsx                             # React entrypoint
+├── Grove_Vision_Studio_Colab_Runtime.ipynb  # One-click Google Colab T4 + ngrok deployment notebook
+├── colab_setup.sh                           # Shell provisioning script (Cloudflare Tunnel / Colab)
+├── server.ts                                # Express + Vite dev/prod server + SSE build/train streams
+├── .env.example                             # Database, RustFS, Gemini & toolchain env template
+├── .gitignore                               # Excludes node_modules, dist, .env, .data, local assets
+├── package.json
+├── tsconfig.json
+└── vite.config.ts
+```
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    subgraph Browser["Browser Workbench (HTTPS Context)"]
+        UI["React 19 + Fluent UI v9\nNodeFlow / Monaco C++ / Train ML"]
+        Twin["2D Hardware Twin\nPinout & Bus Inspector"]
+        Serial["WebSerial Engine\nSSCMA AT · XMODEM-1K · esptool-js"]
+    end
+
+    subgraph Tunnel["HTTPS Ingress (Colab T4)"]
+        Ngrok["ngrok / Cloudflare Tunnel\n:443 -> :3000"]
+    end
+
+    subgraph Backend["Express + Worker Host (server.ts :3000)"]
+        API["REST + SSE APIs\n/api/projects · /api/datasets\n/api/firmware · /api/training"]
+        Cli["arduino-cli\nesp32:esp32s3 + Seeed_Arduino_SSCMA"]
+        Worker["Python T4 Worker\ntrain_sscma.py + ethos-u-vela"]
+    end
+
+    subgraph Persistence["External / Local Persistence"]
+        PG[("PostgreSQL\nDrizzle ORM")]
+        S3[("RustFS S3\nDatasets · .tflite · .bin")]
+    end
+
+    subgraph Hardware["Edge Hardware over USB"]
+        GV2["Grove Vision AI V2\nHimax HX6538 + Ethos-U55 + OV5647"]
+        XIAO["XIAO ESP32S3\nWiFi · Tracker · Servo · SD · WebUI"]
+    end
+
+    UI <--> Ngrok
+    Ngrok <--> API
+    API --> Cli
+    API --> Worker
+    API <--> PG
+    API <--> S3
+    Worker --> S3
+    Serial <-->|"UART 921600 / XMODEM"| GV2
+    Serial <-->|"USB CDC / esptool"| XIAO
+    GV2 <-->|"UART / I2C (SSCMA)"| XIAO
+```
+
+### Runtime Flow
+1. **Graph -> Firmware**: Editing nodes or choosing a preset in `NodeFlowEditor` deterministically updates the C++17 Arduino sketch (`arduinoGenerator.ts`) and synchronizes UART/I2C pin mappings on `DeviceDigitalTwin`.
+2. **Firmware Compile & Flash**: Clicking **Deploy & Flash** sends the `.ino` source to `POST /api/firmware/compile`, compiles via `arduino-cli` (`esp32:esp32:XIAO_ESP32S3`), streams build logs over SSE, stores `bootloader.bin` / `partitions.bin` / `sketch.ino.bin` in RustFS, and flashes the XIAO ESP32S3 directly from Chrome/Edge via `esptool-js`.
+3. **Training & Vela Compilation**: Annotated COCO samples are persisted to PostgreSQL + RustFS, then `train_sscma.py` executes real **ModelAssistant** training, structured pruning, TFLite INT8 quantization, and `vela` NPU compilation (`--accelerator-config ethos-u55-64`). The resulting `*_vela.tflite` is flashed to Grove Vision AI V2 via **XMODEM-1K**.
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+| :--- | :--- |
+| **Frontend UI** | React 19, TypeScript, Fluent UI v9 (`@fluentui/react-components`), Tailwind CSS v4, Lucide Icons |
+| **Visual Editors** | `@xyflow/react` v13 (Node Graph), `@monaco-editor/react` (C++17 Light Theme) |
+| **Hardware Protocols** | WebSerial API, `esptool-js`, custom XMODEM-1K flasher, SSCMA AT Protocol (`AT+INVOKE`, `AT+TSCORE`, `AT+TIOU`) |
+| **Backend Server** | Node.js 22, Express 4, Server-Sent Events (SSE), `tsx`, Vite 8 |
+| **Database & Storage** | PostgreSQL (`pg` + Drizzle ORM), RustFS (`@aws-sdk/client-s3`) with local `.data/` fallback |
+| **Edge ML & Firmware** | Seeed-Studio/ModelAssistant (SSCMA), PyTorch, TensorFlow Lite INT8, `ethos-u-vela`, `arduino-cli` |
+| **Optional AI Helper** | Google Gemini (`@google/genai`) server-side proxy |
+
+---
+
+## How to Build
+
+### Prerequisites
+- **Node.js 20+** (Node 22 LTS recommended) & `npm`
+- **Python 3.10+** (with PyTorch, `ethos-u-vela`, and `ModelAssistant` if running ML training locally)
+- **`arduino-cli`** with `esp32:esp32` core and `Seeed_Arduino_SSCMA` library (if compiling firmware locally)
+- Chromium-based browser (**Chrome** or **Edge**) over **HTTPS** or `http://localhost` for WebSerial access
+
+### Local Setup & Production Build
+
+1. **Install dependencies**:
+   ```bash
+   npm install --legacy-peer-deps
+   ```
+
+2. **Configure environment variables**:
+   ```bash
+   cp .env.example .env
+   ```
+   Update `.env` with your PostgreSQL connection (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_SSL`), RustFS credentials (`RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET`), and optional `GEMINI_API_KEY`. When `DB_HOST` or `RUSTFS_ENDPOINT` are left empty, the server automatically falls back to local `.data/` JSON/object storage.
+
+3. **Run in Development Mode**:
+   ```bash
+   npm run dev
+   ```
+   Open `http://localhost:3000`.
+
+4. **Type-check & Production Build**:
+   ```bash
+   npm run lint
+   npm run build
+   NODE_ENV=production npm start
+   ```
+
+---
+
+## How to Deploy
+
+### Option A: Google Colab T4 GPU + ngrok (Recommended for Training & WebSerial)
+WebSerial (`navigator.serial`) requires an HTTPS origin when accessed remotely. The included [`Grove_Vision_Studio_Colab_Runtime.ipynb`](Grove_Vision_Studio_Colab_Runtime.ipynb) notebook provisions everything inside a free Google Colab T4 GPU runtime:
+
+1. Upload or clone this repository into Google Colab (select **Runtime -> Change runtime type -> T4 GPU**).
+2. Open **`Grove_Vision_Studio_Colab_Runtime.ipynb`** and set your `NGROK_AUTHTOKEN` (plus optional `DB_*`, `RUSTFS_*`, and `GEMINI_API_KEY` values).
+3. Run the notebook cells sequentially:
+   - Installs **Node.js 22** and runs `npm install --legacy-peer-deps`
+   - Installs **`arduino-cli`**, the `esp32:esp32` board core, `Seeed_Arduino_SSCMA`, and `ESP32Servo`
+   - Clones **Seeed-Studio/ModelAssistant** (`SSCMA`), installs **`ethos-u-vela`**, and verifies `server/workers/train_sscma.py`
+   - Builds the Vite bundle (`npm run build`) and starts the production Express + worker server (`npm start` on port `3000`)
+   - Launches a **`pyngrok`** HTTPS tunnel and prints the public `https://*.ngrok-free.app` IDE URL.
+
+### Option B: Cloudflare Tunnel on Colab / Linux GPU Server
+If you prefer Cloudflare Quick Tunnels instead of ngrok, run the bundled setup script:
+```bash
+chmod +x colab_setup.sh
+./colab_setup.sh
+```
+This provisions Node 20+, `arduino-cli`, `ModelAssistant`, `ethos-u-vela`, builds the app, starts the Express server on port `3000`, and exposes an HTTPS `trycloudflare.com` URL.

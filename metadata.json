@@ -1,0 +1,6 @@
+{
+  "name": "Grove Vision Studio",
+  "description": "Unified Edge AI and Embedded Vision IDE for Seeed Studio Grove Vision AI Module V2 (Himax HX6538 + Ethos-U55 NPU) and XIAO ESP32S3.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

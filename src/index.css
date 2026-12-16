@@ -1,0 +1,101 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --font-display: 'Plus Jakarta Sans', 'Segoe UI', system-ui, sans-serif;
+    --font-body: 'Public Sans', 'Segoe UI', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', 'Cascadia Code', monospace;
+    --xy-background-color: #FFFFFF;
+    --xy-background-color-default: #FFFFFF;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #FAF9F8;
+    color: #201F1E;
+    font-family: var(--font-body);
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.react-flow,
+.react-flow__pane,
+.react-flow__background {
+  background-color: #FFFFFF !important;
+  color-scheme: light !important;
+}
+
+.react-flow {
+  --xy-background-color: #FFFFFF;
+  --xy-background-color-default: #FFFFFF;
+  --xy-controls-button-background-color: #FFFFFF;
+  --xy-controls-button-background-color-default: #FFFFFF;
+  --xy-controls-button-background-color-hover: #EFF6FC;
+  --xy-controls-button-background-color-hover-default: #EFF6FC;
+  --xy-controls-button-color: #201F1E;
+  --xy-controls-button-color-default: #201F1E;
+  --xy-controls-button-color-hover: #0078D4;
+  --xy-controls-button-color-hover-default: #0078D4;
+  --xy-controls-button-border-color: #E1DFDD;
+  --xy-controls-button-border-color-default: #E1DFDD;
+  --xy-controls-box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+.react-flow__controls {
+  background-color: #FFFFFF !important;
+  border: 1px solid #E1DFDD !important;
+  border-radius: 6px !important;
+  overflow: hidden;
+}
+
+.react-flow__controls-button {
+  background-color: #FFFFFF !important;
+  color: #201F1E !important;
+  border-bottom: 1px solid #E1DFDD !important;
+}
+
+.react-flow__controls-button:hover {
+  background-color: #EFF6FC !important;
+  color: #0078D4 !important;
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor !important;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom crisp Fluent scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #C8C6C4;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #A19F9D;
+}
