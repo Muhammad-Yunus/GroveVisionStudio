@@ -165,6 +165,7 @@ def write_derived_sscma_config(
     batch_size: int,
     imgsz: int,
     lr: float,
+    train_count: int = 1,
     augment_flip: bool = True,
     augment_mosaic: bool = True,
 ) -> Path:
@@ -204,8 +205,12 @@ def write_derived_sscma_config(
                     cfg[pipe_name], imgsz, augment_flip, augment_mosaic
                 )
 
+        effective_batch = max(1, min(batch_size, max(1, train_count)))
         if "train_dataloader" in cfg:
-            cfg.train_dataloader["batch_size"] = batch_size
+            cfg.train_dataloader["batch_size"] = effective_batch
+            cfg.train_dataloader["drop_last"] = False
+            if "num_workers" in cfg.train_dataloader:
+                cfg.train_dataloader["num_workers"] = min(2, int(cfg.train_dataloader.get("num_workers", 2)))
             ds = cfg.train_dataloader.get("dataset", {})
             ds["data_root"] = data_root_str
             ds["ann_file"] = "train/_annotations.coco.json"
@@ -218,6 +223,8 @@ def write_derived_sscma_config(
 
         if "val_dataloader" in cfg:
             cfg.val_dataloader["batch_size"] = 1
+            if "num_workers" in cfg.val_dataloader:
+                cfg.val_dataloader["num_workers"] = min(2, int(cfg.val_dataloader.get("num_workers", 2)))
             ds = cfg.val_dataloader.get("dataset", {})
             ds["data_root"] = data_root_str
             ds["ann_file"] = "val/_annotations.coco.json"
@@ -273,7 +280,8 @@ def write_derived_sscma_config(
         f"imgsz = ({imgsz}, {imgsz})\n\n"
         + head_override
         + f"train_dataloader = dict(\n"
-        f"    batch_size={batch_size},\n"
+        f"    batch_size={max(1, min(batch_size, max(1, train_count)))},\n"
+        f"    drop_last=False,\n"
         f"    dataset=dict(\n"
         f"        data_root=data_root,\n"
         f"        ann_file='train/_annotations.coco.json',\n"
@@ -387,6 +395,7 @@ def main():
         batch_size=args.batch_size,
         imgsz=args.imgsz,
         lr=args.lr,
+        train_count=train_count,
         augment_flip=not args.no_augment_flip,
         augment_mosaic=not args.no_augment_mosaic,
     )
@@ -545,6 +554,22 @@ def main():
         sys.exit(1)
     exported_tflite = tflite_files[-1]
 
+    if not args.int8:
+        size_kb = round(exported_tflite.stat().st_size / 1024, 1)
+        emit(
+            "log",
+            message="[WARN] INT8 quantization disabled; skipping Arm Ethos-U55 Vela compiler (NPU requires INT8 ops). Returning float32 .tflite.",
+        )
+        emit(
+            "completed",
+            velaTflitePath=str(exported_tflite),
+            sramKb=None,
+            latencyMs=None,
+            modelSizeKb=size_kb,
+            velaOptimized=False,
+        )
+        return
+
     emit("status", status="compiling_vela")
     emit(
         "log",
@@ -596,6 +621,7 @@ def main():
         sramKb=sram_kb,
         latencyMs=latency_ms,
         modelSizeKb=size_kb,
+        velaOptimized=True,
     )
 
 

@@ -827,6 +827,9 @@ export function validateExecutionGraph(graph: SerializedGraph): {
       claimPin(Number(n.data.params.gpioPin ?? 3), n.data.title);
     } else if (n.data.kind === 'sd_card_logger') {
       claimPin(Number(n.data.params.csPin ?? 21), n.data.title);
+      claimPin(7, 'microSD SPI SCK (D8)');
+      claimPin(8, 'microSD SPI MISO (D9)');
+      claimPin(9, 'microSD SPI MOSI (D10)');
     }
   }
   for (const [pin, owners] of pinOwners.entries()) {
@@ -1345,8 +1348,9 @@ export function generateArduinoSketch(
         }}`
       : 'null';
 
+    const drawSkeleton = Boolean(aiNode?.data.params.drawSkeleton ?? true);
     const dashboardHtml =
-      `<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>XIAO ESP32S3 Vision Preview</title></head><body style='margin:0;padding:16px;font-family:Segoe UI,sans-serif;background:#faf9f8;color:#201f1e'><h3 style='margin:0 0 8px'>Grove Vision V2 + XIAO ESP32S3 Live Preview</h3><div id='hud' style='font:600 13px monospace;margin-bottom:8px;color:#0078d4'>Waiting for stream...</div><canvas id='c' width='${frameW}' height='${frameH}' style='width:360px;height:360px;background:#fff;border:1px solid #d2d0ce;border-radius:6px'></canvas><script>const cv=document.getElementById('c'),cx=cv.getContext('2d'),hud=document.getElementById('hud'),img=new Image();const ROI=${roiJsCfg},LINE=${lineJsCfg},D_BOX=${drawBoxes},D_ID=${drawTrackIds},D_TR=${drawTrails},D_LN=${drawTripwire},D_ROI=${drawRoiZone},LW=${strokeWidth};img.onload=()=>{cx.drawImage(img,0,0,cv.width,cv.height);draw();};let lastData=null;function draw(){if(!lastData)return;if(D_ROI&&ROI){cx.fillStyle=lastData.roi?'rgba(209,52,56,0.18)':'rgba(0,120,212,0.10)';cx.fillRect(ROI.x,ROI.y,ROI.w,ROI.h);cx.strokeStyle=lastData.roi?'#d13438':'#0078d4';cx.lineWidth=1.5;cx.strokeRect(ROI.x,ROI.y,ROI.w,ROI.h);}if(D_LN&&LINE){cx.strokeStyle='#ffb900';cx.lineWidth=2;cx.setLineDash([5,4]);cx.beginPath();if(LINE.vert){cx.moveTo(LINE.pos,0);cx.lineTo(LINE.pos,cv.height);}else{cx.moveTo(0,LINE.pos);cx.lineTo(cv.width,LINE.pos);}cx.stroke();cx.setLineDash([]);}if(D_BOX){(lastData.boxes||[]).forEach(b=>{cx.strokeStyle='#0078d4';cx.lineWidth=LW;cx.strokeRect(b.x-b.w/2,b.y-b.h/2,b.w,b.h);cx.fillStyle='#0078d4';cx.fillRect(b.x-b.w/2,Math.max(0,b.y-b.h/2-14),68,14);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('C'+b.target+' '+b.score+'%',b.x-b.w/2+3,Math.max(10,b.y-b.h/2-3));});(lastData.classes||[]).slice(0,3).forEach((cl,idx)=>{cx.fillStyle='#8764b8';cx.fillRect(6,cv.height-22-idx*18,120,16);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('C'+cl.target+': '+cl.score+'%',10,cv.height-10-idx*18);});}(lastData.tracks||[]).forEach(t=>{if(D_TR&&t.trail&&t.trail.length>1){cx.strokeStyle='#107c10';cx.lineWidth=1.5;cx.beginPath();t.trail.forEach((p,i)=>i?cx.lineTo(p[0],p[1]):cx.moveTo(p[0],p[1]));cx.stroke();}if(D_ID){cx.fillStyle='#107c10';cx.fillRect(t.x-14,Math.min(cv.height-14,t.y+4),30,13);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('#'+t.id,t.x-11,Math.min(cv.height-4,t.y+14));}});}setInterval(async()=>{try{const r=await fetch('${streamRoute}');lastData=await r.json();const c=lastData.counts||{};const cl=(lastData.classes||[])[0];hud.textContent='NPU:'+(lastData.infer_ms||0)+'ms | Det:'+(lastData.boxes||[]).length+(cl?' | Top C'+cl.target+':'+cl.score+'%':'')+(c.in!==undefined?' | IN:'+c.in+' OUT:'+c.out+' Active:'+c.active:'');if(lastData.image){img.src='data:image/jpeg;base64,'+lastData.image;}else{cx.clearRect(0,0,cv.width,cv.height);draw();}}catch(e){}},160);</script></body></html>`;
+      `<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>XIAO ESP32S3 Vision Preview</title></head><body style='margin:0;padding:16px;font-family:Segoe UI,sans-serif;background:#faf9f8;color:#201f1e'><h3 style='margin:0 0 8px'>Grove Vision V2 + XIAO ESP32S3 Live Preview</h3><div id='hud' style='font:600 13px monospace;margin-bottom:8px;color:#0078d4'>Waiting for stream...</div><canvas id='c' width='${frameW}' height='${frameH}' style='width:360px;height:360px;background:#fff;border:1px solid #d2d0ce;border-radius:6px'></canvas><script>const cv=document.getElementById('c'),cx=cv.getContext('2d'),hud=document.getElementById('hud'),img=new Image();const ROI=${roiJsCfg},LINE=${lineJsCfg},D_BOX=${drawBoxes},D_SKEL=${drawSkeleton},D_ID=${drawTrackIds},D_TR=${drawTrails},D_LN=${drawTripwire},D_ROI=${drawRoiZone},LW=${strokeWidth};const PL=[[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]];img.onload=()=>{cx.drawImage(img,0,0,cv.width,cv.height);draw();};let lastData=null;function draw(){if(!lastData)return;if(D_ROI&&ROI){cx.fillStyle=lastData.roi?'rgba(209,52,56,0.18)':'rgba(0,120,212,0.10)';cx.fillRect(ROI.x,ROI.y,ROI.w,ROI.h);cx.strokeStyle=lastData.roi?'#d13438':'#0078d4';cx.lineWidth=1.5;cx.strokeRect(ROI.x,ROI.y,ROI.w,ROI.h);}if(D_LN&&LINE){cx.strokeStyle='#ffb900';cx.lineWidth=2;cx.setLineDash([5,4]);cx.beginPath();if(LINE.vert){cx.moveTo(LINE.pos,0);cx.lineTo(LINE.pos,cv.height);}else{cx.moveTo(0,LINE.pos);cx.lineTo(cv.width,LINE.pos);}cx.stroke();cx.setLineDash([]);}if(D_BOX){(lastData.boxes||[]).forEach(b=>{cx.strokeStyle='#0078d4';cx.lineWidth=LW;cx.strokeRect(b.x-b.w/2,b.y-b.h/2,b.w,b.h);cx.fillStyle='#0078d4';cx.fillRect(b.x-b.w/2,Math.max(0,b.y-b.h/2-14),68,14);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('C'+b.target+' '+b.score+'%',b.x-b.w/2+3,Math.max(10,b.y-b.h/2-3));});(lastData.points||[]).forEach(pt=>{cx.beginPath();cx.arc(pt.x,pt.y,3.5,0,Math.PI*2);cx.fillStyle='#008272';cx.fill();});if(D_SKEL){(lastData.keypoints||[]).forEach(kp=>{PL.forEach(([a,b])=>{const p=kp[a],q=kp[b];if(p&&q){cx.beginPath();cx.moveTo(p[0],p[1]);cx.lineTo(q[0],q[1]);cx.strokeStyle='#10b981';cx.lineWidth=1.5;cx.stroke();}});kp.forEach(p=>{cx.beginPath();cx.arc(p[0],p[1],2.5,0,Math.PI*2);cx.fillStyle='#0078d4';cx.fill();});});}(lastData.classes||[]).slice(0,3).forEach((cl,idx)=>{cx.fillStyle='#8764b8';cx.fillRect(6,cv.height-22-idx*18,120,16);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('C'+cl.target+': '+cl.score+'%',10,cv.height-10-idx*18);});}(lastData.tracks||[]).forEach(t=>{if(D_TR&&t.trail&&t.trail.length>1){cx.strokeStyle='#107c10';cx.lineWidth=1.5;cx.beginPath();t.trail.forEach((p,i)=>i?cx.lineTo(p[0],p[1]):cx.moveTo(p[0],p[1]));cx.stroke();}if(D_ID){cx.fillStyle='#107c10';cx.fillRect(t.x-14,Math.min(cv.height-14,t.y+4),30,13);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('#'+t.id,t.x-11,Math.min(cv.height-4,t.y+14));}});}setInterval(async()=>{try{const r=await fetch('${streamRoute}');lastData=await r.json();const c=lastData.counts||{};const cl=(lastData.classes||[])[0];hud.textContent='NPU:'+(lastData.infer_ms||0)+'ms | Det:'+(lastData.boxes||[]).length+(cl?' | Top C'+cl.target+':'+cl.score+'%':'')+(c.in!==undefined?' | IN:'+c.in+' OUT:'+c.out+' Active:'+c.active:'');if(lastData.image){img.src='data:image/jpeg;base64,'+lastData.image;}else{cx.clearRect(0,0,cv.width,cv.height);draw();}}catch(e){}},160);</script></body></html>`;
 
     lines.push(`    String html = "${escapeCppString(dashboardHtml)}";`);
     lines.push('    server.send(200, "text/html", html);');
@@ -1457,9 +1461,10 @@ export function generateArduinoSketch(
   }
 
   if (aiNode?.data.kind === 'image_classification') {
+    const topK = Math.max(1, Math.min(10, Number(aiNode.data.params.topK ?? 3)));
     lines.push('    bool clsMatch = false;');
     lines.push('    String classesJson = "[";');
-    lines.push('    for (int i = 0; i < AI.classes().size(); i++) {');
+    lines.push(`    for (int i = 0; i < (int)AI.classes().size() && i < ${topK}; i++) {`);
     lines.push('      auto &cls = AI.classes()[i];');
     lines.push(`      if ((int)cls.score >= ${confMin}) clsMatch = true;`);
     lines.push('      if (i > 0) classesJson += ",";');
@@ -1467,8 +1472,8 @@ export function generateArduinoSketch(
     lines.push('    }');
     lines.push('    classesJson += "]";');
     lines.push('    bool triggerMatch = clsMatch || !dets.empty();');
-    lines.push(`    bool gpioMatch = false;`);
-    lines.push(`    for (int i = 0; i < AI.classes().size(); i++) if ((int)AI.classes()[i].score >= ${gpioMinScore}) gpioMatch = true;`);
+    lines.push('    bool gpioMatch = false;');
+    lines.push(`    for (int i = 0; i < (int)AI.classes().size() && i < ${topK}; i++) if ((int)AI.classes()[i].score >= ${gpioMinScore}) gpioMatch = true;`);
   } else {
     lines.push('    bool triggerMatch = !dets.empty();');
     lines.push(`    bool gpioMatch = false;`);
@@ -1604,6 +1609,28 @@ export function generateArduinoSketch(
     if (aiNode?.data.kind === 'image_classification') {
       lines.push('    latestPayloadJson += ",\\"classes\\":";');
       lines.push('    latestPayloadJson += classesJson;');
+    }
+    if (aiNode?.data.kind === 'pose_estimation') {
+      lines.push('    {');
+      lines.push('      String ptsJson = "[";');
+      lines.push('      for (int i = 0; i < (int)AI.points().size(); i++) {');
+      lines.push('        if (i > 0) ptsJson += ",";');
+      lines.push('        ptsJson += "{\\"x\\":" + String((int)AI.points()[i].x) + ",\\"y\\":" + String((int)AI.points()[i].y) + "}";');
+      lines.push('      }');
+      lines.push('      ptsJson += "]";');
+      lines.push('      String kpJson = "[";');
+      lines.push('      for (int i = 0; i < (int)AI.keypoints().size(); i++) {');
+      lines.push('        if (i > 0) kpJson += ",";');
+      lines.push('        kpJson += "[";');
+      lines.push('        for (int j = 0; j < (int)AI.keypoints()[i].points.size(); j++) {');
+      lines.push('          if (j > 0) kpJson += ",";');
+      lines.push('          kpJson += "[" + String((int)AI.keypoints()[i].points[j].x) + "," + String((int)AI.keypoints()[i].points[j].y) + "]";');
+      lines.push('        }');
+      lines.push('        kpJson += "]";');
+      lines.push('      }');
+      lines.push('      kpJson += "]";');
+      lines.push('      latestPayloadJson += ",\\"points\\":" + ptsJson + ",\\"keypoints\\":" + kpJson;');
+      lines.push('    }');
     }
     if (enableTracker) {
       lines.push('    latestPayloadJson += ",\\"tracks\\":";');

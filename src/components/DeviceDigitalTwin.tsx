@@ -235,15 +235,15 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
     for (const n of nodes) {
       const p = n.data.params || {};
       if (n.data.kind === 'pwm_servo_tracker') {
-        const gp = Number(p.gpioPin ?? 3);
+        const gp = Number(p.gpioPin ?? 2);
         peripherals.push(`Servo (GPIO${gp})`);
         addGpio(gp, 'LEDC Servo PWM');
       } else if (n.data.kind === 'buzzer_led_alert') {
-        const gp = Number(p.pin ?? 21);
+        const gp = Number(p.gpioPin ?? 4);
         peripherals.push(`Alert (GPIO${gp})`);
         addGpio(gp, 'Buzzer/LED Alert');
       } else if (n.data.kind === 'gpio_trigger') {
-        const gp = Number(p.gpioPin ?? 21);
+        const gp = Number(p.gpioPin ?? 3);
         peripherals.push(`Trigger (GPIO${gp})`);
         addGpio(gp, 'GPIO Trigger');
       } else if (n.data.kind === 'sd_card_logger') {

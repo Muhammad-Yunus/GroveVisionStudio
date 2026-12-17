@@ -742,6 +742,7 @@ async function startServer(): Promise<void> {
               sramKb?: number | null;
               latencyMs?: number | null;
               modelSizeKb?: number;
+              velaOptimized?: boolean;
             };
             if (evt.event === 'log' && evt.message) {
               job.logs.push(evt.message);
@@ -776,14 +777,15 @@ async function startServer(): Promise<void> {
               await updateTrainingJob(jobId, { status: evt.status });
             } else if (evt.event === 'completed' && evt.velaTflitePath) {
               const buf = fs.readFileSync(evt.velaTflitePath);
-              const modelKey = `models/${jobId}/model_int8_vela.tflite`;
+              const isVela = evt.velaOptimized ?? true;
+              const modelKey = `models/${jobId}/${isVela ? 'model_int8_vela.tflite' : 'model_float32.tflite'}`;
               await putObject(modelKey, buf, 'application/octet-stream');
               job.status = 'completed';
               job.rustfsTfliteVelaKey = modelKey;
               job.metrics.npuSramKb = evt.sramKb ?? 0;
               job.metrics.modelSizeKb = evt.modelSizeKb ?? Math.round(buf.byteLength / 1024);
               job.metrics.estimatedLatencyMs = evt.latencyMs ?? 0;
-              job.metrics.velaOptimized = true;
+              job.metrics.velaOptimized = isVela;
               await updateTrainingJob(jobId, {
                 status: 'completed',
                 rustfsTfliteVelaKey: modelKey,

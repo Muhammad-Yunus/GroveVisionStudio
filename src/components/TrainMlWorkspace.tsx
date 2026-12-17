@@ -237,22 +237,26 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
     if (!files || files.length === 0) return;
     setApiError(null);
     for (const file of Array.from(files)) {
-      const dims = await readImageDimensions(file);
-      const fd = new FormData();
-      fd.append('projectId', projectId);
-      fd.append('split', 'train');
-      fd.append('width', String(dims.width));
-      fd.append('height', String(dims.height));
-      fd.append('image', file);
-      // Uploaded images start unannotated so the user draws exact bounding boxes in the Annotator
-      fd.append('yoloAnnotations', '[]');
-      const resp = await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}/samples`, {
-        method: 'POST',
-        body: fd,
-      });
-      if (!resp.ok) {
-        const payload = await resp.json().catch(() => ({}));
-        setApiError(payload.error || `Failed to upload ${file.name} (${resp.status})`);
+      try {
+        const dims = await readImageDimensions(file);
+        const fd = new FormData();
+        fd.append('projectId', projectId);
+        fd.append('split', 'train');
+        fd.append('width', String(dims.width));
+        fd.append('height', String(dims.height));
+        fd.append('image', file);
+        // Uploaded images start unannotated so the user draws exact bounding boxes in the Annotator
+        fd.append('yoloAnnotations', '[]');
+        const resp = await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}/samples`, {
+          method: 'POST',
+          body: fd,
+        });
+        if (!resp.ok) {
+          const payload = await resp.json().catch(() => ({}));
+          setApiError(payload.error || `Failed to upload ${file.name} (${resp.status})`);
+        }
+      } catch (err) {
+        setApiError((err as Error).message || `Network error uploading ${file.name}`);
       }
     }
     await onRefreshDataset();
@@ -267,21 +271,26 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
   const saveCurrentAnnotation = async (): Promise<boolean> => {
     if (!annotatingSample) return false;
     setApiError(null);
-    const resp = await fetch(`/api/samples/${encodeURIComponent(annotatingSample.id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        yoloAnnotations: draftBoxes,
-        split: annotatingSample.split,
-      }),
-    });
-    if (!resp.ok) {
-      const payload = await resp.json().catch(() => ({}));
-      setApiError(payload.error || `Failed to save annotation (${resp.status})`);
+    try {
+      const resp = await fetch(`/api/samples/${encodeURIComponent(annotatingSample.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          yoloAnnotations: draftBoxes,
+          split: annotatingSample.split,
+        }),
+      });
+      if (!resp.ok) {
+        const payload = await resp.json().catch(() => ({}));
+        setApiError(payload.error || `Failed to save annotation (${resp.status})`);
+        return false;
+      }
+      await onRefreshDataset();
+      return true;
+    } catch (err) {
+      setApiError((err as Error).message || 'Network error saving annotation');
       return false;
     }
-    await onRefreshDataset();
-    return true;
   };
 
   const handleSaveAndClose = async () => {
@@ -302,13 +311,17 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
 
   const handleDeleteSample = async (sampleId: string) => {
     setApiError(null);
-    const resp = await fetch(`/api/samples/${encodeURIComponent(sampleId)}`, { method: 'DELETE' });
-    if (!resp.ok) {
-      const payload = await resp.json().catch(() => ({}));
-      setApiError(payload.error || `Failed to delete sample (${resp.status})`);
-      return;
+    try {
+      const resp = await fetch(`/api/samples/${encodeURIComponent(sampleId)}`, { method: 'DELETE' });
+      if (!resp.ok) {
+        const payload = await resp.json().catch(() => ({}));
+        setApiError(payload.error || `Failed to delete sample (${resp.status})`);
+        return;
+      }
+      await onRefreshDataset();
+    } catch (err) {
+      setApiError((err as Error).message || 'Network error deleting sample');
     }
-    await onRefreshDataset();
   };
 
   const history = activeJob?.metrics.history ?? [];
@@ -985,8 +998,6 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
             <div className="p-4 grid grid-cols-1 md:grid-cols-[480px_1fr] gap-4 items-start">
               <canvas
                 ref={annotCanvasRef}
-                width={annotCanvasDims.width}
-                height={annotCanvasDims.height}
                 onMouseDown={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
                   const x = ((e.clientX - rect.left) / rect.width) * annotCanvasDims.width;
