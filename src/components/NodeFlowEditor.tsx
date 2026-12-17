@@ -283,12 +283,19 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
       setMeasuredById((prev) => ({ ...prev, ...measuredUpdates }));
     }
 
-    const nextNodes = applied.map((n: Node<StudioNodeData>) => ({
-      id: n.id,
-      type: n.type || 'studioNode',
-      position: n.position,
-      data: n.data,
-    }));
+    const nextNodes = applied.map((n: Node<StudioNodeData>) => {
+      const { showPreview: _sp, previewImageUrl: _piu, ...cleanData } = n.data;
+      return {
+        id: n.id,
+        type: n.type || 'studioNode',
+        position: n.position,
+        data: cleanData,
+      };
+    });
+
+    if (selectedNodeId && !nextNodes.some((n) => n.id === selectedNodeId)) {
+      onSelectNode(null);
+    }
 
     const graphTopologyOrPosChanged =
       nextNodes.length !== graph.nodes.length ||
@@ -300,7 +307,11 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
       );
 
     if (graphTopologyOrPosChanged) {
-      onChangeGraph({ ...graph, nodes: nextNodes });
+      const validIds = new Set(nextNodes.map((n) => n.id));
+      const cleanEdges = graph.edges.filter(
+        (e) => validIds.has(e.source) && validIds.has(e.target),
+      );
+      onChangeGraph({ ...graph, nodes: nextNodes, edges: cleanEdges });
     }
   };
 
@@ -313,10 +324,30 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
       sourceHandle: e.sourceHandle ?? null,
       targetHandle: e.targetHandle ?? null,
     }));
-    onChangeGraph({ ...graph, edges: nextEdges });
+    const edgesChanged =
+      nextEdges.length !== graph.edges.length ||
+      nextEdges.some(
+        (e, idx) =>
+          e.id !== graph.edges[idx]?.id ||
+          e.source !== graph.edges[idx]?.source ||
+          e.target !== graph.edges[idx]?.target,
+      );
+    if (edgesChanged) {
+      onChangeGraph({ ...graph, edges: nextEdges });
+    }
   };
 
   const handleConnect = (conn: Connection) => {
+    if (!conn.source || !conn.target || conn.source === conn.target) return;
+    const duplicate = rfEdges.some(
+      (e) =>
+        e.source === conn.source &&
+        e.target === conn.target &&
+        (e.sourceHandle ?? null) === (conn.sourceHandle ?? null) &&
+        (e.targetHandle ?? null) === (conn.targetHandle ?? null),
+    );
+    if (duplicate) return;
+
     const updated = addEdge(conn, rfEdges).map((e) => ({
       id: e.id,
       source: e.source,

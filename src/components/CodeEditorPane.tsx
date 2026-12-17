@@ -61,9 +61,13 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(code);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard blocked in restricted iframe context
+    }
   };
 
   const handleDownloadIno = () => {

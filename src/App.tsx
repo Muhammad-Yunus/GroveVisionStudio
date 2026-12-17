@@ -183,16 +183,18 @@ export default function App() {
     });
   }
 
-  const refreshDataset = useCallback(async () => {
+  const refreshDataset = useCallback(async (): Promise<boolean> => {
     try {
       const resp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}/datasets`);
-      if (!resp.ok) return;
+      if (!resp.ok) return false;
       const data = (await resp.json()) as { datasets: DatasetRecord[] };
       if (data.datasets.length > 0) {
         setDataset(data.datasets[0]);
+        return true;
       }
+      return false;
     } catch {
-      // ignore
+      return false;
     }
   }, []);
 
@@ -222,7 +224,7 @@ export default function App() {
           setGraph(pData.project.nodeGraph);
           setInoCode(pData.project.generatedIno);
         } else {
-          // Initialize default project + dataset in persistence
+          // Initialize default project in persistence
           await fetch(`/api/projects/${DEFAULT_PROJECT_ID}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
@@ -237,6 +239,10 @@ export default function App() {
               ),
             }),
           });
+        }
+
+        const hasDataset = await refreshDataset();
+        if (!hasDataset) {
           await fetch(`/api/datasets/${DEFAULT_DATASET_ID}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
@@ -246,9 +252,8 @@ export default function App() {
               classNames: ['Person', 'Object'],
             }),
           });
+          await refreshDataset();
         }
-
-        await refreshDataset();
 
         const jobsResp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}/training-jobs`);
         if (jobsResp.ok) {
@@ -468,25 +473,29 @@ export default function App() {
       h: bh / res[1],
     }));
 
-    const resp = await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}/samples`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        projectId: DEFAULT_PROJECT_ID,
-        filename: `grove_usb_${Date.now()}.jpg`,
-        base64Image: base64Data,
-        width: res[0],
-        height: res[1],
-        split: 'train',
-        yoloAnnotations: boxes,
-      }),
-    });
-    if (resp.ok) {
-      await refreshDataset();
-      appendLog('system', 'Captured USB frame and saved to RustFS dataset.', 'success');
-    } else {
-      const errData = (await resp.json().catch(() => ({}))) as { error?: string };
-      appendLog('system', errData.error || 'Failed to save captured USB frame.', 'error');
+    try {
+      const resp = await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}/samples`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId: DEFAULT_PROJECT_ID,
+          filename: `grove_usb_${Date.now()}.jpg`,
+          base64Image: base64Data,
+          width: res[0],
+          height: res[1],
+          split: 'train',
+          yoloAnnotations: boxes,
+        }),
+      });
+      if (resp.ok) {
+        await refreshDataset();
+        appendLog('system', 'Captured USB frame and saved to RustFS dataset.', 'success');
+      } else {
+        const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+        appendLog('system', errData.error || 'Failed to save captured USB frame.', 'error');
+      }
+    } catch (err) {
+      appendLog('system', `Failed to save captured USB frame: ${(err as Error).message}`, 'error');
     }
   };
 
@@ -545,9 +554,15 @@ export default function App() {
         }
       });
 
-      es.onerror = () => {
+      es.onerror = async () => {
         es.close();
         setIsCompiling(false);
+        appendLog('build', 'Build event stream disconnected before completion.', 'error');
+        const bResp = await fetch(`/api/firmware/builds/${encodeURIComponent(buildId)}`).catch(() => null);
+        if (bResp?.ok) {
+          const bData = (await bResp.json()) as { build: FirmwareBuildRecord };
+          setLatestBuild(bData.build);
+        }
       };
     } catch (err) {
       setIsCompiling(false);
@@ -691,6 +706,16 @@ export default function App() {
           setActiveTrainingJob(j.job);
         }
       });
+
+      es.onerror = async () => {
+        es.close();
+        appendLog('training', 'Training event stream disconnected. Syncing job status...', 'warn');
+        const finalResp = await fetch(`/api/training/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
+        if (finalResp?.ok) {
+          const j = (await finalResp.json()) as { job: TrainingJobRecord };
+          setActiveTrainingJob(j.job);
+        }
+      };
     } catch (err) {
       appendLog('training', (err as Error).message, 'error');
     }
@@ -987,6 +1012,7 @@ export default function App() {
         <aside className="w-[276px] shrink-0 h-full overflow-hidden">
           <DeviceDigitalTwin
             config={hardwareConfig}
+            graph={graph}
             selectedPin={selectedPin}
             onSelectPin={(pinId) => setSelectedPin(pinId)}
             onToggleTransport={handleToggleTransport}
@@ -1053,7 +1079,9 @@ export default function App() {
                 latestFrameBase64={livePreviewFrameUrl}
                 xmodemProgress={xmodemProgress}
                 onUpdateDataset={setDataset}
-                onRefreshDataset={refreshDataset}
+                onRefreshDataset={async () => {
+                  await refreshDataset();
+                }}
                 onGrabUsbFrame={handleGrabUsbFrame}
                 onStartTraining={handleStartTraining}
                 onFlashVelaModel={handleFlashVelaModel}
@@ -1135,10 +1163,14 @@ export default function App() {
                 <pre>{`!chmod +x colab_setup.sh && ./colab_setup.sh`}</pre>
                 <button
                   type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText('!chmod +x colab_setup.sh && ./colab_setup.sh');
-                    setCopiedColabCmd(true);
-                    setTimeout(() => setCopiedColabCmd(false), 1500);
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText('!chmod +x colab_setup.sh && ./colab_setup.sh');
+                      setCopiedColabCmd(true);
+                      setTimeout(() => setCopiedColabCmd(false), 1500);
+                    } catch {
+                      // Clipboard blocked in restricted iframe context
+                    }
                   }}
                   className="absolute top-2 right-2 flex items-center gap-1 px-2 py-1 rounded bg-[#323130] text-white text-[10px]"
                 >

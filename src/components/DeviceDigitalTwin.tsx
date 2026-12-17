@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { FlipHorizontal2, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
-import type { HardwareConfig } from '../types/studio';
+import type { HardwareConfig, SerializedGraph } from '../types/studio';
 
 interface DeviceDigitalTwinProps {
   config: HardwareConfig;
+  graph?: SerializedGraph;
   selectedPin: string | null;
   onSelectPin: (pinId: string) => void;
   onToggleTransport: () => void;
@@ -13,6 +14,7 @@ type PinCategory = 'gpio' | 'analog' | 'comm' | 'power' | 'system';
 
 interface PinDef {
   id: string;
+  gpio?: number;
   label: string;
   /** Side when looking at the Back of Grove Vision AI V2 (XIAO ESP32S3 RF shield facing up, USB-C pointing DOWN) */
   backSide: 'left' | 'right';
@@ -36,6 +38,7 @@ const IMG_XIAO_ESP32S3 = '/assets/aistudio/IMG_10fd9cc2-3d14-41a8-bef3-08e005b7a
 const HEADER_PINS: PinDef[] = [
   {
     id: 'D7_RX',
+    gpio: 44,
     label: 'D7 / RX',
     backSide: 'left',
     index: 0,
@@ -45,6 +48,7 @@ const HEADER_PINS: PinDef[] = [
   },
   {
     id: 'D8_SCK',
+    gpio: 7,
     label: 'D8 / SCK',
     backSide: 'left',
     index: 1,
@@ -53,6 +57,7 @@ const HEADER_PINS: PinDef[] = [
   },
   {
     id: 'D9_MISO',
+    gpio: 8,
     label: 'D9 / MISO',
     backSide: 'left',
     index: 2,
@@ -61,6 +66,7 @@ const HEADER_PINS: PinDef[] = [
   },
   {
     id: 'D10_MOSI',
+    gpio: 9,
     label: 'D10 / MOSI',
     backSide: 'left',
     index: 3,
@@ -96,6 +102,7 @@ const HEADER_PINS: PinDef[] = [
   },
   {
     id: 'D6_TX',
+    gpio: 43,
     label: 'D6 / TX',
     backSide: 'right',
     index: 0,
@@ -105,6 +112,7 @@ const HEADER_PINS: PinDef[] = [
   },
   {
     id: 'D5_SCL',
+    gpio: 6,
     label: 'D5 / SCL',
     backSide: 'right',
     index: 1,
@@ -114,6 +122,7 @@ const HEADER_PINS: PinDef[] = [
   },
   {
     id: 'D4_SDA',
+    gpio: 5,
     label: 'D4 / SDA',
     backSide: 'right',
     index: 2,
@@ -123,6 +132,7 @@ const HEADER_PINS: PinDef[] = [
   },
   {
     id: 'D3_A3',
+    gpio: 4,
     label: 'D3 / A3',
     backSide: 'right',
     index: 3,
@@ -131,6 +141,7 @@ const HEADER_PINS: PinDef[] = [
   },
   {
     id: 'D2_A2',
+    gpio: 3,
     label: 'D2 / A2',
     backSide: 'right',
     index: 4,
@@ -139,6 +150,7 @@ const HEADER_PINS: PinDef[] = [
   },
   {
     id: 'D1_A1',
+    gpio: 2,
     label: 'D1 / A1',
     backSide: 'right',
     index: 5,
@@ -147,6 +159,7 @@ const HEADER_PINS: PinDef[] = [
   },
   {
     id: 'D0_A0',
+    gpio: 1,
     label: 'D0 / A0',
     backSide: 'right',
     index: 6,
@@ -159,6 +172,7 @@ function getPinBadgeColors(
   pin: PinDef,
   transport: HardwareConfig['transport'],
   isSelected: boolean,
+  isBoundByGraph: boolean,
 ): { bg: string; border: string; text: string; line: string } {
   const isCommActive =
     (pin.activeWhen === 'uart' && transport === 'uart') ||
@@ -166,6 +180,9 @@ function getPinBadgeColors(
 
   if (isSelected) {
     return { bg: '#0078D4', border: '#005A9E', text: '#FFFFFF', line: '#0078D4' };
+  }
+  if (isBoundByGraph) {
+    return { bg: '#EFF6FC', border: '#0078D4', text: '#005A9E', line: '#0078D4' };
   }
   if (pin.category === 'power') {
     return { bg: '#FDE7E9', border: '#F1707B', text: '#A4262C', line: '#D13438' };
@@ -184,6 +201,7 @@ function getPinBadgeColors(
 
 export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
   config,
+  graph,
   selectedPin,
   onSelectPin,
   onToggleTransport,
@@ -191,7 +209,61 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
   const [side, setSide] = useState<'front' | 'back'>('back');
   const [zoom, setZoom] = useState(1);
 
+  const { activePeripherals, gpioUsageMap } = useMemo(() => {
+    const nodes = graph?.nodes ?? [];
+    const peripherals: string[] = [
+      `Camera (${config.sensor})`,
+      'Ethos-U55',
+      config.transport.toUpperCase(),
+    ];
+    const gpioMap = new Map<number, string[]>();
+    const addGpio = (pinNum: number, role: string) => {
+      if (!Number.isFinite(pinNum)) return;
+      const list = gpioMap.get(pinNum) || [];
+      if (!list.includes(role)) list.push(role);
+      gpioMap.set(pinNum, list);
+    };
+
+    const kinds = new Set(nodes.map((n) => n.data.kind));
+    if (kinds.has('wifi_ap_station')) peripherals.push('WiFi STA/AP');
+    if (kinds.has('async_webserver')) peripherals.push('WebServer');
+    if (kinds.has('mdns_responder')) peripherals.push('mDNS');
+    if (kinds.has('object_tracker_sort')) peripherals.push('SORT Tracker');
+    if (kinds.has('object_counter_line')) peripherals.push('Tripwire Counter');
+    if (kinds.has('http_webhook_post')) peripherals.push('HTTP Webhook');
+
+    for (const n of nodes) {
+      const p = n.data.params || {};
+      if (n.data.kind === 'pwm_servo_tracker') {
+        const gp = Number(p.gpioPin ?? 3);
+        peripherals.push(`Servo (GPIO${gp})`);
+        addGpio(gp, 'LEDC Servo PWM');
+      } else if (n.data.kind === 'buzzer_led_alert') {
+        const gp = Number(p.pin ?? 21);
+        peripherals.push(`Alert (GPIO${gp})`);
+        addGpio(gp, 'Buzzer/LED Alert');
+      } else if (n.data.kind === 'gpio_trigger') {
+        const gp = Number(p.gpioPin ?? 21);
+        peripherals.push(`Trigger (GPIO${gp})`);
+        addGpio(gp, 'GPIO Trigger');
+      } else if (n.data.kind === 'sd_card_logger') {
+        const cs = Number(p.csPin ?? 21);
+        peripherals.push(`microSD SPI (CS GPIO${cs})`);
+        addGpio(cs, 'SD SPI CS');
+        addGpio(7, 'SPI SCK');
+        addGpio(8, 'SPI MISO');
+        addGpio(9, 'SPI MOSI');
+      }
+    }
+
+    return {
+      activePeripherals: Array.from(new Set(peripherals)),
+      gpioUsageMap: gpioMap,
+    };
+  }, [graph, config.sensor, config.transport]);
+
   const activePinInfo = HEADER_PINS.find((p) => p.id === selectedPin);
+  const activePinRoles = activePinInfo?.gpio ? gpioUsageMap.get(activePinInfo.gpio) : undefined;
 
   // Canvas viewBox: 0 0 360 465
   // OV5647 camera sits at top (Y: 10..114) with straight white FPC ribbon entering top CSI (Y: 178)
@@ -470,7 +542,8 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
               const y = getPinY(pin.index);
               const visSide = getVisualSide(pin);
               const isSelected = selectedPin === pin.id;
-              const colors = getPinBadgeColors(pin, config.transport, isSelected);
+              const isBoundByGraph = Boolean(pin.gpio && gpioUsageMap.has(pin.gpio));
+              const colors = getPinBadgeColors(pin, config.transport, isSelected, isBoundByGraph);
               const badgeWidth = 76;
               const badgeHeight = 13;
               const badgeX = visSide === 'left' ? 6 : 360 - badgeWidth - 6;
@@ -489,8 +562,8 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
                     x2={padX}
                     y2={y}
                     stroke={colors.line}
-                    strokeWidth={isSelected ? 1.5 : 0.95}
-                    strokeDasharray={pin.activeWhen ? undefined : '2 1.5'}
+                    strokeWidth={isSelected ? 1.5 : isBoundByGraph ? 1.25 : 0.95}
+                    strokeDasharray={pin.activeWhen || isBoundByGraph ? undefined : '2 1.5'}
                   />
                   <rect
                     x={badgeX}
@@ -500,14 +573,14 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
                     rx={2.5}
                     fill={colors.bg}
                     stroke={colors.border}
-                    strokeWidth={isSelected ? 1.3 : 0.8}
+                    strokeWidth={isSelected || isBoundByGraph ? 1.3 : 0.8}
                   />
                   <text
                     x={badgeX + badgeWidth / 2}
                     y={y + 2.6}
                     textAnchor="middle"
                     fontSize="7"
-                    fontWeight={isSelected || pin.activeWhen ? '700' : '500'}
+                    fontWeight={isSelected || pin.activeWhen || isBoundByGraph ? '700' : '500'}
                     fill={colors.text}
                     fontFamily="JetBrains Mono, monospace"
                   >
@@ -525,6 +598,11 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
         <div className="px-3 py-1.5 bg-[#EFF6FC] border-t border-[#C7E0F4] text-[11px] text-[#005A9E]">
           <span className="font-mono-tabular font-semibold">{activePinInfo.label}:</span>{' '}
           {activePinInfo.description}
+          {activePinRoles && activePinRoles.length > 0 && (
+            <span className="ml-1 font-semibold text-[#0F766E]">
+              · Active: {activePinRoles.join(', ')}
+            </span>
+          )}
         </div>
       )}
 
@@ -534,7 +612,7 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
           <span className="w-2 h-2 rounded-xs bg-[#16A34A]" /> GPIO
         </span>
         <span className="flex items-center gap-1">
-          <span className="w-2 h-2 rounded-xs bg-[#0078D4]" /> Comm (UART/I2C)
+          <span className="w-2 h-2 rounded-xs bg-[#0078D4]" /> Active / Comm
         </span>
         <span className="flex items-center gap-1">
           <span className="w-2 h-2 rounded-xs bg-[#D97706]" /> Analog
@@ -567,18 +645,14 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
           <div className="pt-1">
             <div className="text-[#605E5C] mb-1">Active Peripherals:</div>
             <div className="flex flex-wrap gap-1">
-              <span className="px-1.5 py-0.5 text-[10px] rounded bg-[#EFF6FC] text-[#005A9E] border border-[#C7E0F4]">
-                Camera ({config.sensor})
-              </span>
-              <span className="px-1.5 py-0.5 text-[10px] rounded bg-[#EFF6FC] text-[#005A9E] border border-[#C7E0F4]">
-                Ethos-U55
-              </span>
-              <span className="px-1.5 py-0.5 text-[10px] rounded bg-[#EFF6FC] text-[#005A9E] border border-[#C7E0F4]">
-                {config.transport.toUpperCase()}
-              </span>
-              <span className="px-1.5 py-0.5 text-[10px] rounded bg-[#EFF6FC] text-[#005A9E] border border-[#C7E0F4]">
-                WiFi WebServer
-              </span>
+              {activePeripherals.map((item) => (
+                <span
+                  key={item}
+                  className="px-1.5 py-0.5 text-[10px] rounded bg-[#EFF6FC] text-[#005A9E] border border-[#C7E0F4]"
+                >
+                  {item}
+                </span>
+              ))}
             </div>
           </div>
         </div>

@@ -102,10 +102,22 @@ function getCapabilities(): EnvironmentCapabilities {
   };
 }
 
-// SSE subscriber pools keyed by channel (e.g., `build:<id>` or `train:<id>`)
+// SSE subscriber pools + short-lived event history keyed by channel (e.g., `build:<id>` or `train:<id>`)
 const sseChannels = new Map<string, Set<Response>>();
+const sseHistory = new Map<string, Array<{ event: string; data: unknown }>>();
 
 function broadcastSse(channel: string, event: string, data: unknown): void {
+  const hist = sseHistory.get(channel) ?? [];
+  hist.push({ event, data });
+  if (hist.length > 250) hist.shift();
+  sseHistory.set(channel, hist);
+
+  if (event === 'done') {
+    setTimeout(() => {
+      sseHistory.delete(channel);
+    }, 5 * 60 * 1000).unref();
+  }
+
   const clients = sseChannels.get(channel);
   if (!clients || clients.size === 0) return;
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -141,7 +153,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // SSE stream subscription
+  // SSE stream subscription (replays buffered events if emitted before EventSource connected)
   app.get('/api/events/:channel', (req, res) => {
     const channel = String(req.params.channel || '');
     if (!/^[a-zA-Z0-9:_-]{1,96}$/.test(channel)) {
@@ -158,6 +170,13 @@ async function startServer(): Promise<void> {
     }
     sseChannels.get(channel)!.add(res);
     res.write(`event: ready\ndata: ${JSON.stringify({ channel })}\n\n`);
+
+    const buffered = sseHistory.get(channel);
+    if (buffered && buffered.length > 0) {
+      for (const item of buffered) {
+        res.write(`event: ${item.event}\ndata: ${JSON.stringify(item.data)}\n\n`);
+      }
+    }
 
     req.on('close', () => {
       sseChannels.get(channel)?.delete(res);
@@ -266,10 +285,15 @@ async function startServer(): Promise<void> {
         contentType = req.file.mimetype;
         filename = req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
       } else if (typeof req.body.base64Image === 'string') {
-        const cleanB64 = req.body.base64Image.replace(/^data:image\/\w+;base64,/, '');
+        const cleanB64 = req.body.base64Image.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').trim();
         buffer = Buffer.from(cleanB64, 'base64');
       } else {
         res.status(400).json({ error: 'No image file or base64Image provided' });
+        return;
+      }
+
+      if (buffer.byteLength === 0) {
+        res.status(400).json({ error: 'Decoded image payload is empty' });
         return;
       }
 
@@ -643,6 +667,16 @@ async function startServer(): Promise<void> {
           split: s.split,
           yoloAnnotations: s.yoloAnnotations,
         });
+      }
+
+      if (manifestSamples.length === 0) {
+        const msg = '[ERROR] None of the annotated sample image files could be retrieved from object storage.';
+        job.logs.push(msg);
+        job.status = 'failed';
+        await updateTrainingJob(jobId, { status: 'failed', logs: job.logs });
+        broadcastSse(channel, 'log', { line: msg, level: 'error' });
+        broadcastSse(channel, 'done', { status: 'failed', jobId });
+        return;
       }
 
       const manifestPath = path.join(runDir, 'manifest.json');

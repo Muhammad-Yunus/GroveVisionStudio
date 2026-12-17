@@ -130,10 +130,14 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
               {m.role === 'assistant' && (
                 <button
                   type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(m.text);
-                    setCopiedId(m.id);
-                    setTimeout(() => setCopiedId(null), 1500);
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(m.text);
+                      setCopiedId(m.id);
+                      setTimeout(() => setCopiedId(null), 1500);
+                    } catch {
+                      // Clipboard blocked in restricted iframe context
+                    }
                   }}
                   className="flex items-center gap-1 hover:text-[#0078D4]"
                 >

@@ -126,6 +126,7 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
   const lastFrameTimeRef = useRef<number>(0);
   const fpsRef = useRef<number>(0);
   const lastTrackedPayloadRef = useRef<SscmaInferencePayload | null>(null);
+  const trackerGraphSigRef = useRef<string>('');
   const trackerStateRef = useRef<{
     nextId: number;
     tracks: ClientTrack[];
@@ -140,13 +141,14 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
     }
   }, [selectedNode?.id]);
 
-  // Render live Base64 JPEG frame + bounding boxes + points + classes + keypoints + FPS + RGB histogram
+  // Render live Base64 JPEG frame (or Result-Only telemetry overlays) + FPS + RGB histogram
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    let cancelled = false;
     const data = latestPayload?.data;
     const defaultW = data?.resolution?.[0] || 240;
     const defaultH = data?.resolution?.[1] || 240;
@@ -156,7 +158,9 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
     const roiNode = graph?.nodes.find((n) => n.data.kind === 'roi_zone_filter');
     const drawerNode = graph?.nodes.find((n) => n.data.kind === 'web_canvas_drawer');
 
-    if (!trackerNode && !counterNode) {
+    const trackerSig = `${trackerNode?.id ?? ''}|${counterNode?.id ?? ''}`;
+    if ((!trackerNode && !counterNode) || trackerGraphSigRef.current !== trackerSig) {
+      trackerGraphSigRef.current = trackerSig;
       trackerStateRef.current = { nextId: 1, tracks: [], countIn: 0, countOut: 0 };
       lastTrackedPayloadRef.current = null;
     }
@@ -417,16 +421,24 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
       }
     };
 
-    if (data?.image) {
+    const hasInferenceData = Boolean(
+      data && (data.boxes || data.points || data.classes || data.keypoints || data.perf),
+    );
+
+    const recordFrameTiming = () => {
       const now = performance.now();
       if (lastFrameTimeRef.current > 0) {
         const dt = now - lastFrameTimeRef.current;
         if (dt > 0) fpsRef.current = Math.min(60, Math.round(1000 / dt));
       }
       lastFrameTimeRef.current = now;
+    };
 
+    if (data?.image) {
+      recordFrameTiming();
       const img = new Image();
       img.onload = () => {
+        if (cancelled) return;
         const w = data?.resolution?.[0] || img.naturalWidth || defaultW;
         const h = data?.resolution?.[1] || img.naturalHeight || defaultH;
         canvas.width = w;
@@ -437,6 +449,18 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
       img.src = data.image.startsWith('data:')
         ? data.image
         : `data:image/jpeg;base64,${data.image}`;
+    } else if (hasInferenceData) {
+      recordFrameTiming();
+      canvas.width = defaultW;
+      canvas.height = defaultH;
+      ctx.fillStyle = '#1B1A19';
+      ctx.fillRect(0, 0, defaultW, defaultH);
+      ctx.fillStyle = '#605E5C';
+      ctx.font = '400 9px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('Result-Only Mode (No JPEG Frame)', defaultW / 2, defaultH - 8);
+      ctx.textAlign = 'start';
+      drawOverlays(defaultW, defaultH);
     } else {
       canvas.width = defaultW;
       canvas.height = defaultH;
@@ -454,6 +478,10 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
       ctx.fillText('WebSerial @ 921600 bps', defaultW / 2, defaultH / 2 + 12);
       ctx.textAlign = 'start';
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [latestPayload, confidenceThreshold, iouNms, showBoxes, showFps, showHistogram, groveConnected, classNames, graph]);
 
   const resLabel = latestPayload?.data?.resolution
