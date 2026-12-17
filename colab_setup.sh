@@ -25,7 +25,10 @@ SSCMA_DIR="${SSCMA_DIR:-/content/ModelAssistant}"
 if [ ! -d "$SSCMA_DIR" ]; then
   git clone --depth 1 https://github.com/Seeed-Studio/ModelAssistant.git "$SSCMA_DIR"
 fi
-pip install -q -r "$SSCMA_DIR/requirements.txt" ethos-u-vela pillow
+pip install -q -U openmim ethos-u-vela pillow
+mim install -q "mmengine>=0.7.0" "mmcv>=2.0.0" "mmdet>=3.0.0"
+pip install -q -e "$SSCMA_DIR" --no-deps || true
+pip install -q -r "$SSCMA_DIR/requirements/mminstall.txt" || pip install -q -r "$SSCMA_DIR/requirements.txt" || true
 
 # 4. Install Cloudflared for HTTPS tunnel (required for browser WebSerial API)
 if ! command -v cloudflared >/dev/null 2>&1; then
@@ -34,7 +37,7 @@ if ! command -v cloudflared >/dev/null 2>&1; then
 fi
 
 # 5. Build Grove Vision Studio frontend & start Express backend on port 3000
-npm install
+npm install --legacy-peer-deps
 npm run build
 
 echo "Starting Grove Vision Studio server on :3000..."

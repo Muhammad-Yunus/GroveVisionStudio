@@ -83,15 +83,33 @@ class BufferedByteReader {
   }
 }
 
+export function isRawTfliteFlatbuffer(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 8) return false;
+  // TensorFlow Lite FlatBuffer identifier "TFL3" at offset 4..7
+  return (
+    bytes[4] === 0x54 &&
+    bytes[5] === 0x46 &&
+    bytes[6] === 0x4c &&
+    bytes[7] === 0x33
+  );
+}
+
 export async function flashTfliteViaXmodem(params: {
   port: SerialPortLike;
   tfliteBytes: Uint8Array;
+  fileName?: string;
   onProgress: (percent: number, sentPackets: number, totalPackets: number) => void;
   onLog: (msg: string) => void;
 }): Promise<void> {
-  const { port, tfliteBytes, onProgress, onLog } = params;
+  const { port, tfliteBytes, fileName = 'firmware.img', onProgress, onLog } = params;
   if (!port.readable || !port.writable) {
     throw new Error('Serial port is not open with readable/writable streams');
+  }
+
+  if (isRawTfliteFlatbuffer(tfliteBytes)) {
+    throw new Error(
+      `Safety guard: "${fileName}" is a raw .tflite (TFL3) flatbuffer. Himax WiseEye2 ROM option "1" writes at 0x000000 (firmware slot) and would overwrite SSCMA firmware if flashed directly. Flash a combined output.img via WebSerial, or flash firmware + model to 0xB7B000 with: python3 xmodem/xmodem_send.py --port=/dev/ttyACM0 --baudrate=921600 --protocol=xmodem --file=output.img --model="${fileName} 0xB7B000 0x00000"`,
+    );
   }
 
   const writer = port.writable.getWriter();
@@ -104,34 +122,29 @@ export async function flashTfliteViaXmodem(params: {
     await new Promise((r) => setTimeout(r, 150));
 
     onLog(
-      '[WE2 XMODEM] Waiting for Himax WiseEye2 bootloader CRC ("C"). Press the physical RST button on Grove Vision AI Module V2 to enter bootloader menu (option "1" will be sent automatically)...',
+      '[WE2 XMODEM] Waiting for Himax WiseEye2 bootloader menu. Press the physical RST button on Grove Vision AI Module V2...',
     );
 
-    // Himax WE2 ROM/2nd bootloader outputs boot menu text after RST, expects '1' for XMODEM download,
-    // and then begins emitting 'C' (0x43) every ~1s.
+    // Wait for Himax WE2 ROM bootloader prompt before sending '1', then wait for 'C' (0x43).
     let readyByte = 0;
     let bootTextBuf = '';
     let sentMenuOption = false;
-    const probeBytes = encoder.encode('1');
 
     for (let attempt = 0; attempt < 60; attempt++) {
-      // Periodically nudge bootloader menu with '1' every 1s until 'C' arrives
-      if (!sentMenuOption || attempt % 4 === 0) {
-        await writer.write(probeBytes);
-      }
       try {
         const b = await byteReader.readByte(500);
-        if (b === CRC_READY) {
+        if (b === CRC_READY && sentMenuOption) {
           readyByte = CRC_READY;
           break;
         }
         if (b >= 32 && b < 127) {
-          bootTextBuf += String.fromCharCode(b);
+          bootTextBuf = (bootTextBuf + String.fromCharCode(b)).slice(-256);
           if (
-            bootTextBuf.includes('1.') ||
-            bootTextBuf.includes('Please select') ||
-            bootTextBuf.includes('xmodem') ||
-            bootTextBuf.includes('Xmodem')
+            !sentMenuOption &&
+            (bootTextBuf.includes('Send data using the xmodem') ||
+              bootTextBuf.includes('Please select') ||
+              bootTextBuf.includes('Enter your choice') ||
+              bootTextBuf.includes('1.'))
           ) {
             onLog('[WE2 XMODEM] Bootloader menu detected — selecting option 1 (XMODEM)...');
             await writer.write(encoder.encode('1'));

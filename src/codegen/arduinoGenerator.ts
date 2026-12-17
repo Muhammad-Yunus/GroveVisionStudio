@@ -229,7 +229,7 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
     category: 'outputs',
     description: 'Drive buzzer tone() or status LED on detection, line crossing, or ROI dwell',
     defaultParams: {
-      gpioPin: 21,
+      gpioPin: 4,
       useTone: false,
       freqHz: 2400,
       triggerOn: 'detection',
@@ -434,7 +434,7 @@ export function getPresetGraph(presetName: string): {
             position: { x: 820, y: 60 },
             data: {
               ...createNodeDataFromKind('buzzer_led_alert'),
-              params: { gpioPin: 21, useTone: false, freqHz: 2400, triggerOn: 'roi' },
+              params: { gpioPin: 4, useTone: false, freqHz: 2400, triggerOn: 'roi' },
             },
           },
           {
@@ -804,6 +804,37 @@ export function validateExecutionGraph(graph: SerializedGraph): {
     }
   }
 
+  // Hardware GPIO pin conflict check across XIAO ESP32S3 peripherals
+  const pinOwners = new Map<number, string[]>();
+  const claimPin = (pin: number, owner: string) => {
+    if (!Number.isFinite(pin)) return;
+    const list = pinOwners.get(pin) ?? [];
+    list.push(owner);
+    pinOwners.set(pin, list);
+  };
+  for (const n of graph.nodes) {
+    if (n.data.kind === 'sscma_uart_client') {
+      claimPin(Number(n.data.params.rxPin ?? 44), 'SSCMA UART RX');
+      claimPin(Number(n.data.params.txPin ?? 43), 'SSCMA UART TX');
+    } else if (n.data.kind === 'sscma_i2c_client') {
+      claimPin(Number(n.data.params.sdaPin ?? 5), 'SSCMA I2C SDA');
+      claimPin(Number(n.data.params.sclPin ?? 6), 'SSCMA I2C SCL');
+    } else if (n.data.kind === 'pwm_servo_tracker') {
+      claimPin(Number(n.data.params.gpioPin ?? 2), n.data.title);
+    } else if (n.data.kind === 'buzzer_led_alert') {
+      claimPin(Number(n.data.params.gpioPin ?? 4), n.data.title);
+    } else if (n.data.kind === 'gpio_trigger') {
+      claimPin(Number(n.data.params.gpioPin ?? 3), n.data.title);
+    } else if (n.data.kind === 'sd_card_logger') {
+      claimPin(Number(n.data.params.csPin ?? 21), n.data.title);
+    }
+  }
+  for (const [pin, owners] of pinOwners.entries()) {
+    if (owners.length > 1) {
+      problems.push(`GPIO ${pin} conflict between: ${owners.join(' and ')}.`);
+    }
+  }
+
   return {
     valid: problems.length === 0,
     linkCount: graph.edges.length,
@@ -831,25 +862,55 @@ export function generateArduinoSketch(
   const aiNode = graph.nodes.find((n) => n.data.category === 'ai-ml');
   const uartNode = graph.nodes.find((n) => n.data.kind === 'sscma_uart_client');
   const i2cNode = graph.nodes.find((n) => n.data.kind === 'sscma_i2c_client');
+  const activeTransportNode =
+    hardware.transport === 'i2c' && i2cNode ? i2cNode : uartNode ?? i2cNode;
+
+  // Determine graph reachability from active transport so unwired nodes do not silently execute
+  const reachableFromTransport = new Set<string>();
+  if (activeTransportNode) {
+    const adj = new Map<string, string[]>();
+    for (const edge of graph.edges) {
+      if (!adj.has(edge.source)) adj.set(edge.source, []);
+      adj.get(edge.source)!.push(edge.target);
+    }
+    const queue = [activeTransportNode.id];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (reachableFromTransport.has(cur)) continue;
+      reachableFromTransport.add(cur);
+      for (const nxt of adj.get(cur) || []) queue.push(nxt);
+    }
+  } else {
+    for (const n of graph.nodes) reachableFromTransport.add(n.id);
+  }
+
+  const findActive = (kind: StudioNodeKind) =>
+    graph.nodes.find(
+      (n) =>
+        n.data.kind === kind &&
+        (reachableFromTransport.has(n.id) ||
+          kind === 'wifi_ap_station' ||
+          kind === 'mdns_responder'),
+    );
 
   // Vision Logic Nodes
-  const filterNode = graph.nodes.find((n) => n.data.kind === 'detection_filter');
-  const roiNode = graph.nodes.find((n) => n.data.kind === 'roi_zone_filter');
-  const trackerNode = graph.nodes.find((n) => n.data.kind === 'object_tracker_sort');
-  const counterNode = graph.nodes.find((n) => n.data.kind === 'object_counter_line');
-  const debounceNode = graph.nodes.find((n) => n.data.kind === 'temporal_debounce');
+  const filterNode = findActive('detection_filter');
+  const roiNode = findActive('roi_zone_filter');
+  const trackerNode = findActive('object_tracker_sort');
+  const counterNode = findActive('object_counter_line');
+  const debounceNode = findActive('temporal_debounce');
 
   // Output & Web Nodes
-  const wifiNode = graph.nodes.find((n) => n.data.kind === 'wifi_ap_station');
-  const mdnsNode = graph.nodes.find((n) => n.data.kind === 'mdns_responder');
-  const webNode = graph.nodes.find((n) => n.data.kind === 'async_webserver');
-  const drawerNode = graph.nodes.find((n) => n.data.kind === 'web_canvas_drawer');
-  const servoNode = graph.nodes.find((n) => n.data.kind === 'pwm_servo_tracker');
-  const alertNode = graph.nodes.find((n) => n.data.kind === 'buzzer_led_alert');
-  const gpioNode = graph.nodes.find((n) => n.data.kind === 'gpio_trigger');
-  const sdNode = graph.nodes.find((n) => n.data.kind === 'sd_card_logger');
-  const serialNode = graph.nodes.find((n) => n.data.kind === 'serial_telemetry_bridge');
-  const webhookNode = graph.nodes.find((n) => n.data.kind === 'http_webhook_post');
+  const wifiNode = findActive('wifi_ap_station');
+  const mdnsNode = findActive('mdns_responder');
+  const webNode = findActive('async_webserver');
+  const drawerNode = findActive('web_canvas_drawer');
+  const servoNode = findActive('pwm_servo_tracker');
+  const alertNode = findActive('buzzer_led_alert');
+  const gpioNode = findActive('gpio_trigger');
+  const sdNode = findActive('sd_card_logger');
+  const serialNode = findActive('serial_telemetry_bridge');
+  const webhookNode = findActive('http_webhook_post');
 
   const enableTracker = Boolean(trackerNode || counterNode);
   const enableWeb = Boolean(webNode || drawerNode);
@@ -1053,9 +1114,10 @@ export function generateArduinoSketch(
 
   if (alertNode) {
     lines.push(`// @node ${alertNode.id}`);
-    lines.push(`const int ALERT_PIN = ${Number(alertNode.data.params.gpioPin ?? 21)};`);
+    lines.push(`const int ALERT_PIN = ${Number(alertNode.data.params.gpioPin ?? 4)};`);
     lines.push(`const bool ALERT_USE_TONE = ${Boolean(alertNode.data.params.useTone ?? false) ? 'true' : 'false'};`);
     lines.push(`const int ALERT_FREQ_HZ = ${Number(alertNode.data.params.freqHz ?? 2400)};`);
+    lines.push('unsigned long alertOffAtMs = 0;');
   }
 
   if (gpioNode) {
@@ -1225,6 +1287,7 @@ export function generateArduinoSketch(
     lines.push('  }');
   } else {
     lines.push(`  // @node ${uartNode?.id ?? 'transport_uart'}`);
+    lines.push('  GroveSerial.setRxBufferSize(16384);');
     lines.push(`  GroveSerial.begin(${baudRate}, SERIAL_8N1, ${rxPin}, ${txPin});`);
     lines.push('  while (!AI.begin(&GroveSerial)) {');
     lines.push('    Serial.println("[SSCMA] Waiting for Grove Vision V2 over UART...");');
@@ -1283,7 +1346,7 @@ export function generateArduinoSketch(
       : 'null';
 
     const dashboardHtml =
-      `<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>XIAO ESP32S3 Vision Preview</title></head><body style='margin:0;padding:16px;font-family:Segoe UI,sans-serif;background:#faf9f8;color:#201f1e'><h3 style='margin:0 0 8px'>Grove Vision V2 + XIAO ESP32S3 Live Preview</h3><div id='hud' style='font:600 13px monospace;margin-bottom:8px;color:#0078d4'>Waiting for stream...</div><canvas id='c' width='${frameW}' height='${frameH}' style='width:360px;height:360px;background:#fff;border:1px solid #d2d0ce;border-radius:6px'></canvas><script>const cv=document.getElementById('c'),cx=cv.getContext('2d'),hud=document.getElementById('hud'),img=new Image();const ROI=${roiJsCfg},LINE=${lineJsCfg},D_BOX=${drawBoxes},D_ID=${drawTrackIds},D_TR=${drawTrails},D_LN=${drawTripwire},D_ROI=${drawRoiZone},LW=${strokeWidth};img.onload=()=>{cx.drawImage(img,0,0,cv.width,cv.height);draw();};let lastData=null;function draw(){if(!lastData)return;if(D_ROI&&ROI){cx.fillStyle=lastData.roi?'rgba(209,52,56,0.18)':'rgba(0,120,212,0.10)';cx.fillRect(ROI.x,ROI.y,ROI.w,ROI.h);cx.strokeStyle=lastData.roi?'#d13438':'#0078d4';cx.lineWidth=1.5;cx.strokeRect(ROI.x,ROI.y,ROI.w,ROI.h);}if(D_LN&&LINE){cx.strokeStyle='#ffb900';cx.lineWidth=2;cx.setLineDash([5,4]);cx.beginPath();if(LINE.vert){cx.moveTo(LINE.pos,0);cx.lineTo(LINE.pos,cv.height);}else{cx.moveTo(0,LINE.pos);cx.lineTo(cv.width,LINE.pos);}cx.stroke();cx.setLineDash([]);}if(D_BOX){(lastData.boxes||[]).forEach(b=>{cx.strokeStyle='#0078d4';cx.lineWidth=LW;cx.strokeRect(b.x-b.w/2,b.y-b.h/2,b.w,b.h);cx.fillStyle='#0078d4';cx.fillRect(b.x-b.w/2,Math.max(0,b.y-b.h/2-14),68,14);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('C'+b.target+' '+b.score+'%',b.x-b.w/2+3,Math.max(10,b.y-b.h/2-3));});}(lastData.tracks||[]).forEach(t=>{if(D_TR&&t.trail&&t.trail.length>1){cx.strokeStyle='#107c10';cx.lineWidth=1.5;cx.beginPath();t.trail.forEach((p,i)=>i?cx.lineTo(p[0],p[1]):cx.moveTo(p[0],p[1]));cx.stroke();}if(D_ID){cx.fillStyle='#107c10';cx.fillRect(t.x-14,Math.min(cv.height-14,t.y+4),30,13);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('#'+t.id,t.x-11,Math.min(cv.height-4,t.y+14));}});}setInterval(async()=>{try{const r=await fetch('${streamRoute}');lastData=await r.json();const c=lastData.counts||{};hud.textContent='NPU:'+(lastData.infer_ms||0)+'ms | Det:'+(lastData.boxes||[]).length+(c.in!==undefined?' | IN:'+c.in+' OUT:'+c.out+' Active:'+c.active:'');if(lastData.image){img.src='data:image/jpeg;base64,'+lastData.image;}else{cx.clearRect(0,0,cv.width,cv.height);draw();}}catch(e){}},160);</script></body></html>`;
+      `<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>XIAO ESP32S3 Vision Preview</title></head><body style='margin:0;padding:16px;font-family:Segoe UI,sans-serif;background:#faf9f8;color:#201f1e'><h3 style='margin:0 0 8px'>Grove Vision V2 + XIAO ESP32S3 Live Preview</h3><div id='hud' style='font:600 13px monospace;margin-bottom:8px;color:#0078d4'>Waiting for stream...</div><canvas id='c' width='${frameW}' height='${frameH}' style='width:360px;height:360px;background:#fff;border:1px solid #d2d0ce;border-radius:6px'></canvas><script>const cv=document.getElementById('c'),cx=cv.getContext('2d'),hud=document.getElementById('hud'),img=new Image();const ROI=${roiJsCfg},LINE=${lineJsCfg},D_BOX=${drawBoxes},D_ID=${drawTrackIds},D_TR=${drawTrails},D_LN=${drawTripwire},D_ROI=${drawRoiZone},LW=${strokeWidth};img.onload=()=>{cx.drawImage(img,0,0,cv.width,cv.height);draw();};let lastData=null;function draw(){if(!lastData)return;if(D_ROI&&ROI){cx.fillStyle=lastData.roi?'rgba(209,52,56,0.18)':'rgba(0,120,212,0.10)';cx.fillRect(ROI.x,ROI.y,ROI.w,ROI.h);cx.strokeStyle=lastData.roi?'#d13438':'#0078d4';cx.lineWidth=1.5;cx.strokeRect(ROI.x,ROI.y,ROI.w,ROI.h);}if(D_LN&&LINE){cx.strokeStyle='#ffb900';cx.lineWidth=2;cx.setLineDash([5,4]);cx.beginPath();if(LINE.vert){cx.moveTo(LINE.pos,0);cx.lineTo(LINE.pos,cv.height);}else{cx.moveTo(0,LINE.pos);cx.lineTo(cv.width,LINE.pos);}cx.stroke();cx.setLineDash([]);}if(D_BOX){(lastData.boxes||[]).forEach(b=>{cx.strokeStyle='#0078d4';cx.lineWidth=LW;cx.strokeRect(b.x-b.w/2,b.y-b.h/2,b.w,b.h);cx.fillStyle='#0078d4';cx.fillRect(b.x-b.w/2,Math.max(0,b.y-b.h/2-14),68,14);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('C'+b.target+' '+b.score+'%',b.x-b.w/2+3,Math.max(10,b.y-b.h/2-3));});(lastData.classes||[]).slice(0,3).forEach((cl,idx)=>{cx.fillStyle='#8764b8';cx.fillRect(6,cv.height-22-idx*18,120,16);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('C'+cl.target+': '+cl.score+'%',10,cv.height-10-idx*18);});}(lastData.tracks||[]).forEach(t=>{if(D_TR&&t.trail&&t.trail.length>1){cx.strokeStyle='#107c10';cx.lineWidth=1.5;cx.beginPath();t.trail.forEach((p,i)=>i?cx.lineTo(p[0],p[1]):cx.moveTo(p[0],p[1]));cx.stroke();}if(D_ID){cx.fillStyle='#107c10';cx.fillRect(t.x-14,Math.min(cv.height-14,t.y+4),30,13);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('#'+t.id,t.x-11,Math.min(cv.height-4,t.y+14));}});}setInterval(async()=>{try{const r=await fetch('${streamRoute}');lastData=await r.json();const c=lastData.counts||{};const cl=(lastData.classes||[])[0];hud.textContent='NPU:'+(lastData.infer_ms||0)+'ms | Det:'+(lastData.boxes||[]).length+(cl?' | Top C'+cl.target+':'+cl.score+'%':'')+(c.in!==undefined?' | IN:'+c.in+' OUT:'+c.out+' Active:'+c.active:'');if(lastData.image){img.src='data:image/jpeg;base64,'+lastData.image;}else{cx.clearRect(0,0,cv.width,cv.height);draw();}}catch(e){}},160);</script></body></html>`;
 
     lines.push(`    String html = "${escapeCppString(dashboardHtml)}";`);
     lines.push('    server.send(200, "text/html", html);');
@@ -1304,15 +1367,16 @@ export function generateArduinoSketch(
   lines.push('    std::vector<DetectedObj> dets;');
 
   if (aiNode?.data.kind === 'pose_estimation') {
+    lines.push('    for (int i = 0; i < AI.keypoints().size(); i++) {');
+    lines.push('      auto &kp = AI.keypoints()[i];');
+    lines.push('      dets.push_back({(int)kp.box.x, (int)kp.box.y, (int)kp.box.w, (int)kp.box.h, (int)kp.box.score, (int)kp.box.target});');
+    lines.push('    }');
     lines.push('    for (int i = 0; i < AI.points().size(); i++) {');
     lines.push('      auto &pt = AI.points()[i];');
     lines.push('      dets.push_back({(int)pt.x, (int)pt.y, 12, 12, (int)pt.score, (int)pt.target});');
     lines.push('    }');
   } else if (aiNode?.data.kind === 'image_classification') {
-    lines.push('    for (int i = 0; i < AI.classes().size(); i++) {');
-    lines.push('      auto &cls = AI.classes()[i];');
-    lines.push('      dets.push_back({FRAME_W / 2, FRAME_H / 2, FRAME_W / 2, FRAME_H / 2, (int)cls.score, (int)cls.target});');
-    lines.push('    }');
+    lines.push('    // Classification uses AI.classes() directly (no synthetic bounding boxes)');
   } else {
     lines.push('    for (int i = 0; i < AI.boxes().size(); i++) {');
     lines.push('      auto &box = AI.boxes()[i];');
@@ -1392,9 +1456,24 @@ export function generateArduinoSketch(
     lines.push('    }');
   }
 
-  lines.push('    bool triggerMatch = !dets.empty();');
-  lines.push(`    bool gpioMatch = false;`);
-  lines.push(`    for (const auto& d : dets) if (d.score >= ${gpioMinScore}) gpioMatch = true;`);
+  if (aiNode?.data.kind === 'image_classification') {
+    lines.push('    bool clsMatch = false;');
+    lines.push('    String classesJson = "[";');
+    lines.push('    for (int i = 0; i < AI.classes().size(); i++) {');
+    lines.push('      auto &cls = AI.classes()[i];');
+    lines.push(`      if ((int)cls.score >= ${confMin}) clsMatch = true;`);
+    lines.push('      if (i > 0) classesJson += ",";');
+    lines.push('      classesJson += "{\\"target\\":" + String((int)cls.target) + ",\\"score\\":" + String((int)cls.score) + "}";');
+    lines.push('    }');
+    lines.push('    classesJson += "]";');
+    lines.push('    bool triggerMatch = clsMatch || !dets.empty();');
+    lines.push(`    bool gpioMatch = false;`);
+    lines.push(`    for (int i = 0; i < AI.classes().size(); i++) if ((int)AI.classes()[i].score >= ${gpioMinScore}) gpioMatch = true;`);
+  } else {
+    lines.push('    bool triggerMatch = !dets.empty();');
+    lines.push(`    bool gpioMatch = false;`);
+    lines.push(`    for (const auto& d : dets) if (d.score >= ${gpioMinScore}) gpioMatch = true;`);
+  }
 
   if (debounceNode) {
     lines.push(`    // @node ${debounceNode.id}`);
@@ -1471,24 +1550,48 @@ export function generateArduinoSketch(
     else if (trigMode === 'roi' && roiNode) alertCond = 'roiTriggered';
     lines.push(`    // @node ${alertNode.id}`);
     lines.push(`    if (${alertCond}) {`);
-    lines.push('      if (ALERT_USE_TONE) tone(ALERT_PIN, ALERT_FREQ_HZ, 120);');
-    lines.push('      else digitalWrite(ALERT_PIN, HIGH);');
-    lines.push('    } else if (!ALERT_USE_TONE) {');
-    lines.push('      digitalWrite(ALERT_PIN, LOW);');
-    lines.push('    }');
+    if (servoNode) {
+      // Avoid tone() LEDC timer collision with 50Hz servo LEDC timer when both are active
+      lines.push('      digitalWrite(ALERT_PIN, HIGH);');
+      lines.push('      alertOffAtMs = millis() + 120;');
+      lines.push('    } else if (alertOffAtMs > 0 && alertOffAtMs <= millis()) {');
+      lines.push('      digitalWrite(ALERT_PIN, LOW);');
+      lines.push('      alertOffAtMs = 0;');
+      lines.push('    }');
+    } else {
+      lines.push('      if (ALERT_USE_TONE) tone(ALERT_PIN, ALERT_FREQ_HZ, 120);');
+      lines.push('      else digitalWrite(ALERT_PIN, HIGH);');
+      lines.push('    } else if (!ALERT_USE_TONE) {');
+      lines.push('      digitalWrite(ALERT_PIN, LOW);');
+      lines.push('    }');
+    }
   }
 
   if (sdNode) {
     lines.push(`    // @node ${sdNode.id}`);
-    lines.push('    if (sdReady && !dets.empty() && (millis() - lastSdLogMs >= SD_LOG_INTERVAL_MS)) {');
+    lines.push('    if (sdReady && triggerMatch && (millis() - lastSdLogMs >= SD_LOG_INTERVAL_MS)) {');
     lines.push('      lastSdLogMs = millis();');
     lines.push('      File f = SD.open(SD_LOG_PATH, FILE_APPEND);');
     lines.push('      if (f) {');
-    lines.push(
-      `        f.printf("%lu,%u,%lu,%lu,%d,%d,%d,%d,%d\\n", millis(), (unsigned)dets.size(), ${
-        counterNode ? 'totalCountIn' : '0UL'
-      }, ${counterNode ? 'totalCountOut' : '0UL'}, ${roiNode ? '(roiTriggered ? 1 : 0)' : '0'}, dets[0].target, dets[0].score, dets[0].x, dets[0].y);`,
-    );
+    if (aiNode?.data.kind === 'image_classification') {
+      lines.push(
+        `        int topCls = AI.classes().size() > 0 ? (int)AI.classes()[0].target : -1; int topScr = AI.classes().size() > 0 ? (int)AI.classes()[0].score : 0;`,
+      );
+      lines.push(
+        `        f.printf("%lu,%u,%lu,%lu,%d,%d,%d,0,0\\n", millis(), (unsigned)AI.classes().size(), ${
+          counterNode ? 'totalCountIn' : '0UL'
+        }, ${counterNode ? 'totalCountOut' : '0UL'}, ${roiNode ? '(roiTriggered ? 1 : 0)' : '0'}, topCls, topScr);`,
+      );
+    } else {
+      lines.push(
+        `        int tCls = dets.empty() ? -1 : dets[0].target; int tScr = dets.empty() ? 0 : dets[0].score; int tX = dets.empty() ? 0 : dets[0].x; int tY = dets.empty() ? 0 : dets[0].y;`,
+      );
+      lines.push(
+        `        f.printf("%lu,%u,%lu,%lu,%d,%d,%d,%d,%d\\n", millis(), (unsigned)dets.size(), ${
+          counterNode ? 'totalCountIn' : '0UL'
+        }, ${counterNode ? 'totalCountOut' : '0UL'}, ${roiNode ? '(roiTriggered ? 1 : 0)' : '0'}, tCls, tScr, tX, tY);`,
+      );
+    }
     lines.push('        f.close();');
     lines.push('      }');
     lines.push('    }');
@@ -1498,6 +1601,10 @@ export function generateArduinoSketch(
     lines.push(`    // @node ${webNode?.id ?? drawerNode?.id ?? 'web_server'}`);
     lines.push('    latestPayloadJson = "{\\"boxes\\":";');
     lines.push('    latestPayloadJson += boxesJson;');
+    if (aiNode?.data.kind === 'image_classification') {
+      lines.push('    latestPayloadJson += ",\\"classes\\":";');
+      lines.push('    latestPayloadJson += classesJson;');
+    }
     if (enableTracker) {
       lines.push('    latestPayloadJson += ",\\"tracks\\":";');
       lines.push('    latestPayloadJson += tracksJson;');
@@ -1545,22 +1652,40 @@ export function generateArduinoSketch(
     if (enableTracker) {
       lines.push('      outJson += "\\"tracks\\":" + tracksJson + ",";');
     }
+    if (aiNode?.data.kind === 'image_classification') {
+      lines.push('      outJson += "\\"classes\\":" + classesJson + ",";');
+    }
     lines.push('      outJson += "\\"detections\\":" + boxesJson + "}";');
     lines.push('      Serial.println(outJson);');
     lines.push('    }');
   }
 
   if (webhookNode) {
+    const hookMinScore = Number(webhookNode.data.params.minScore ?? confMin);
     lines.push(`    // @node ${webhookNode.id}`);
-    lines.push('    if (triggerMatch && WiFi.status() == WL_CONNECTED && (millis() - lastWebhookMs >= WEBHOOK_COOLDOWN_MS)) {');
+    lines.push('    bool hookCondition = false;');
+    if (counterNode && !roiNode) {
+      lines.push('    hookCondition = lineCrossEvent;');
+    } else if (aiNode?.data.kind === 'image_classification') {
+      lines.push(`    for (int i = 0; i < AI.classes().size(); i++) if ((int)AI.classes()[i].score >= ${hookMinScore}) hookCondition = true;`);
+      if (debounceNode) lines.push('    hookCondition = hookCondition && debouncedActive;');
+    } else {
+      lines.push(`    for (const auto& d : dets) if (d.score >= ${hookMinScore}) hookCondition = true;`);
+      if (debounceNode) lines.push('    hookCondition = hookCondition && debouncedActive;');
+      if (roiNode) lines.push('    hookCondition = hookCondition && roiTriggered;');
+    }
+    lines.push('    if (hookCondition && WiFi.status() == WL_CONNECTED && (millis() - lastWebhookMs >= WEBHOOK_COOLDOWN_MS)) {');
     lines.push('      lastWebhookMs = millis();');
     lines.push('      HTTPClient http;');
+    lines.push('      http.setTimeout(1500);');
     lines.push('      http.begin(WEBHOOK_URL);');
     lines.push('      http.addHeader("Content-Type", "application/json");');
     lines.push(
       `      String hookBody = "{\\"infer_ms\\":" + String(AI.perf().inference)${
         counterNode ? ' + ",\\"count_in\\":" + String(totalCountIn) + ",\\"count_out\\":" + String(totalCountOut)' : ''
-      }${roiNode ? ' + ",\\"roi_triggered\\":" + String(roiTriggered ? "true" : "false")' : ''} + ",\\"detections\\":" + boxesJson + "}";`,
+      }${roiNode ? ' + ",\\"roi_triggered\\":" + String(roiTriggered ? "true" : "false")' : ''}${
+        aiNode?.data.kind === 'image_classification' ? ' + ",\\"classes\\":" + classesJson' : ''
+      } + ",\\"detections\\":" + boxesJson + "}";`,
     );
     lines.push('      http.POST(hookBody);');
     lines.push('      http.end();');

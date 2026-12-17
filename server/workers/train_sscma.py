@@ -121,6 +121,41 @@ def prepare_coco_dataset(manifest_path: Path, work_dir: Path):
     return classes, len(coco_splits["train"]["images"]), len(coco_splits["val"]["images"])
 
 
+def _patch_pipeline_transforms(
+    node,
+    imgsz: int,
+    augment_flip: bool,
+    augment_mosaic: bool,
+):
+    """Recursively update Resize/Mosaic/Pad/RandomFlip transforms inside MMEngine pipelines."""
+    if isinstance(node, list):
+        return [_patch_pipeline_transforms(item, imgsz, augment_flip, augment_mosaic) for item in node]
+    if isinstance(node, dict):
+        patched = {
+            k: _patch_pipeline_transforms(v, imgsz, augment_flip, augment_mosaic)
+            for k, v in node.items()
+        }
+        t_type = str(patched.get("type", ""))
+        if t_type in ("Resize", "YOLOv5KeepRatioResize", "LetterResize"):
+            if "scale" in patched:
+                patched["scale"] = (imgsz, imgsz)
+        elif t_type == "Pad":
+            if "size" in patched:
+                patched["size"] = (imgsz, imgsz)
+        elif "Mosaic" in t_type:
+            if "img_scale" in patched:
+                patched["img_scale"] = (imgsz, imgsz)
+            if not augment_mosaic:
+                patched["prob"] = 0.0
+        elif "RandomAffine" in t_type:
+            if "border" in patched:
+                patched["border"] = (-imgsz // 2, -imgsz // 2)
+        elif "RandomFlip" in t_type and not augment_flip:
+            patched["prob"] = 0.0
+        return patched
+    return node
+
+
 def write_derived_sscma_config(
     base_cfg: Path,
     work_dir: Path,
@@ -130,18 +165,102 @@ def write_derived_sscma_config(
     batch_size: int,
     imgsz: int,
     lr: float,
+    augment_flip: bool = True,
+    augment_mosaic: bool = True,
 ) -> Path:
-    """Write a derived MMEngine config inheriting the ModelAssistant base config so
-    ModelAssistant variables (`num_classes`, `height`, `width`, `data_root`, `epochs`) evaluate cleanly."""
+    """Write a derived MMEngine config inheriting or resolving the ModelAssistant base config
+    so resolution, classes, pipelines, evaluator, and hyperparameters match the UI settings."""
     derived_cfg = work_dir / "grove_vision_sscma_config.py"
     classes_tuple = tuple(classes)
     val_interval = max(1, min(10, epochs // 5))
     data_root_str = str(work_dir.resolve()).rstrip("/") + "/"
 
+    # When mmengine is installed (Colab/SSCMA worker), load & patch the resolved config directly
+    # so inherited pipelines (img_scale/Resize/Pad/Mosaic/FomoMetric) always reflect actual settings.
+    try:
+        from mmengine.config import Config  # type: ignore
+
+        cfg = Config.fromfile(str(base_cfg.resolve()))
+        cfg.data_root = data_root_str
+        cfg.num_classes = len(classes)
+        cfg.epochs = epochs
+        cfg.height = imgsz
+        cfg.width = imgsz
+        cfg.img_scale = (imgsz, imgsz)
+        cfg.imgsz = (imgsz, imgsz)
+
+        if hasattr(cfg, "model") and isinstance(cfg.model, dict):
+            if "bbox_head" in cfg.model and isinstance(cfg.model["bbox_head"], dict):
+                if "head_module" in cfg.model["bbox_head"]:
+                    cfg.model["bbox_head"]["head_module"]["num_classes"] = len(classes)
+                else:
+                    cfg.model["bbox_head"]["num_classes"] = len(classes)
+            elif "head" in cfg.model and isinstance(cfg.model["head"], dict):
+                cfg.model["head"]["num_classes"] = len(classes)
+
+        for pipe_name in ("train_pipeline", "val_pipeline", "test_pipeline", "train_pipeline_stage2"):
+            if pipe_name in cfg:
+                cfg[pipe_name] = _patch_pipeline_transforms(
+                    cfg[pipe_name], imgsz, augment_flip, augment_mosaic
+                )
+
+        if "train_dataloader" in cfg:
+            cfg.train_dataloader["batch_size"] = batch_size
+            ds = cfg.train_dataloader.get("dataset", {})
+            ds["data_root"] = data_root_str
+            ds["ann_file"] = "train/_annotations.coco.json"
+            ds["data_prefix"] = dict(img="train/")
+            ds["metainfo"] = dict(classes=classes_tuple)
+            if "pipeline" in ds:
+                ds["pipeline"] = _patch_pipeline_transforms(
+                    ds["pipeline"], imgsz, augment_flip, augment_mosaic
+                )
+
+        if "val_dataloader" in cfg:
+            cfg.val_dataloader["batch_size"] = 1
+            ds = cfg.val_dataloader.get("dataset", {})
+            ds["data_root"] = data_root_str
+            ds["ann_file"] = "val/_annotations.coco.json"
+            ds["data_prefix"] = dict(img="val/")
+            ds["metainfo"] = dict(classes=classes_tuple)
+            if "pipeline" in ds:
+                ds["pipeline"] = _patch_pipeline_transforms(
+                    ds["pipeline"], imgsz, augment_flip, augment_mosaic
+                )
+
+        if "test_dataloader" in cfg:
+            cfg.test_dataloader = cfg.val_dataloader
+
+        for eval_key in ("val_evaluator", "test_evaluator"):
+            if eval_key in cfg and isinstance(cfg[eval_key], dict):
+                ev_type = str(cfg[eval_key].get("type", ""))
+                if "ann_file" in cfg[eval_key] or ("CocoMetric" in ev_type and arch != "fomo_mobilenetv2"):
+                    cfg[eval_key]["ann_file"] = data_root_str + "val/_annotations.coco.json"
+
+        if "optim_wrapper" in cfg and isinstance(cfg.optim_wrapper, dict):
+            if "optimizer" in cfg.optim_wrapper and isinstance(cfg.optim_wrapper["optimizer"], dict):
+                cfg.optim_wrapper["optimizer"]["lr"] = lr
+
+        if "train_cfg" in cfg and isinstance(cfg.train_cfg, dict):
+            cfg.train_cfg["by_epoch"] = True
+            cfg.train_cfg["max_epochs"] = epochs
+            cfg.train_cfg["val_interval"] = val_interval
+
+        cfg.dump(str(derived_cfg))
+        return derived_cfg
+    except Exception:
+        pass
+
+    # Fallback _base_ inheritance template (e.g., dry-run verification without mmengine installed)
     if arch == "fomo_mobilenetv2":
         head_override = f"model = dict(head=dict(num_classes={len(classes)}))\n"
+        eval_override = "# FomoMetric reads dataset from val_dataloader; do not pass ann_file\n"
     else:
         head_override = f"model = dict(bbox_head=dict(head_module=dict(num_classes={len(classes)})))\n"
+        eval_override = (
+            "val_evaluator = dict(ann_file=data_root + 'val/_annotations.coco.json')\n"
+            "test_evaluator = val_evaluator\n\n"
+        )
 
     cfg_text = (
         f"_base_ = ['{base_cfg.resolve()}']\n\n"
@@ -150,6 +269,7 @@ def write_derived_sscma_config(
         f"epochs = {epochs}\n"
         f"height = {imgsz}\n"
         f"width = {imgsz}\n"
+        f"img_scale = ({imgsz}, {imgsz})\n"
         f"imgsz = ({imgsz}, {imgsz})\n\n"
         + head_override
         + f"train_dataloader = dict(\n"
@@ -171,9 +291,8 @@ def write_derived_sscma_config(
         f"    ),\n"
         f")\n\n"
         f"test_dataloader = val_dataloader\n"
-        f"val_evaluator = dict(ann_file=data_root + 'val/_annotations.coco.json')\n"
-        f"test_evaluator = val_evaluator\n\n"
-        f"optim_wrapper = dict(optimizer=dict(lr={lr}))\n"
+        + eval_override
+        + f"optim_wrapper = dict(optimizer=dict(lr={lr}))\n"
         f"train_cfg = dict(by_epoch=True, max_epochs={epochs}, val_interval={val_interval})\n"
     )
     derived_cfg.write_text(cfg_text, encoding="utf-8")
@@ -182,7 +301,7 @@ def write_derived_sscma_config(
 
 def apply_l1_weight_pruning(ckpt_path: Path, sparsity: float, out_path: Path) -> float:
     """Apply real PyTorch magnitude L1 pruning to 4D Conv2d weights in the trained checkpoint
-    before INT8 TFLite export."""
+    before post-pruning fine-tune recovery & INT8 TFLite export."""
     import torch
 
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
@@ -194,7 +313,7 @@ def apply_l1_weight_pruning(ckpt_path: Path, sparsity: float, out_path: Path) ->
         if isinstance(tensor, torch.Tensor) and tensor.ndim == 4 and tensor.is_floating_point():
             flat = tensor.abs().view(-1)
             k = int(round(sparsity * flat.numel()))
-            if k > 0 and k < flat.numel():
+            if 0 < k < flat.numel():
                 thresh = torch.kthvalue(flat, k).values
                 mask = (tensor.abs() > thresh).to(tensor.dtype)
                 pruned = tensor * mask
@@ -222,7 +341,9 @@ def main():
     parser.add_argument("--imgsz", type=int, default=192)
     parser.add_argument("--lr", type=float, default=0.01)
     parser.add_argument("--prune-sparsity", type=float, default=0.0)
-    parser.add_argument("--int8", action="store_true", default=True)
+    parser.add_argument("--int8", action="store_true", default=False)
+    parser.add_argument("--no-augment-flip", action="store_true", default=False)
+    parser.add_argument("--no-augment-mosaic", action="store_true", default=False)
     args = parser.parse_args()
 
     work_dir = Path(args.work_dir).resolve()
@@ -266,6 +387,8 @@ def main():
         batch_size=args.batch_size,
         imgsz=args.imgsz,
         lr=args.lr,
+        augment_flip=not args.no_augment_flip,
+        augment_mosaic=not args.no_augment_mosaic,
     )
 
     emit(
@@ -293,7 +416,9 @@ def main():
     loss_re = re.compile(r"(?:^|\s)loss:\s*([0-9.]+)")
     box_loss_re = re.compile(r"loss_bbox:\s*([0-9.]+)")
     cls_loss_re = re.compile(r"loss_cls:\s*([0-9.]+)")
-    map50_re = re.compile(r"(?:coco/)?bbox_mAP_50:\s*([0-9.]+)")
+    map50_re = re.compile(
+        r"(?:coco/)?bbox_mAP_50:\s*([0-9.]+)|(?:^|\s)(?:fomo/|FOMO/)?(?:F1|f1|precision|top1/acc):\s*([0-9.]+)"
+    )
     map_re = re.compile(r"(?:coco/)?bbox_mAP:\s*([0-9.]+)")
 
     current_epoch = 0
@@ -309,13 +434,17 @@ def main():
         if m_ep or m_loss or m_map50:
             if m_ep:
                 current_epoch = int(m_ep.group(1))
+            parsed_map50 = None
+            if m_map50:
+                raw_score = float(m_map50.group(1) or m_map50.group(2))
+                parsed_map50 = round(raw_score / 100.0, 4) if raw_score > 1.0 else raw_score
             emit(
                 "metric",
                 epoch=current_epoch,
                 loss=float(m_loss.group(1)) if m_loss else None,
                 boxLoss=float(m_box.group(1)) if m_box else None,
                 clsLoss=float(m_cls.group(1)) if m_cls else None,
-                map50=float(m_map50.group(1)) if m_map50 else None,
+                map50=parsed_map50,
                 map5095=float(m_map.group(1)) if m_map else None,
             )
 
@@ -323,7 +452,11 @@ def main():
         emit("error", message="ModelAssistant tools/train.py exited with non-zero status.")
         sys.exit(1)
 
-    checkpoints = sorted(output_dir.glob("best_*.pth")) or sorted(output_dir.glob("epoch_*.pth")) or sorted(output_dir.glob("*.pth"))
+    checkpoints = (
+        sorted(output_dir.glob("best_*.pth"))
+        or sorted(output_dir.glob("epoch_*.pth"))
+        or sorted(output_dir.glob("*.pth"))
+    )
     if not checkpoints:
         emit("error", message="No PyTorch checkpoint (.pth) produced by ModelAssistant training.")
         sys.exit(1)
@@ -338,6 +471,47 @@ def main():
         achieved_pct = apply_l1_weight_pruning(ckpt_to_export, args.prune_sparsity, pruned_ckpt)
         ckpt_to_export = pruned_ckpt
         emit("log", message=f"[INFO] Conv2d pruning complete: {achieved_pct}% zero weights saved to {pruned_ckpt.name}")
+
+        recovery_epochs = min(3, max(1, args.epochs // 10))
+        recovery_lr = max(1e-5, args.lr * 0.1)
+        recovery_dir = output_dir / "prune_recovery"
+        recovery_dir.mkdir(exist_ok=True)
+        emit(
+            "log",
+            message=f"[INFO] Running {recovery_epochs}-epoch post-pruning fine-tune recovery (lr={recovery_lr:.5f})...",
+        )
+        rec_cmd = [
+            sys.executable,
+            str(sscma_dir / "tools" / "train.py"),
+            str(derived_cfg),
+            "--work-dir",
+            str(recovery_dir),
+            "--cfg-options",
+            f"load_from={pruned_ckpt}",
+            f"train_cfg.max_epochs={recovery_epochs}",
+            "train_cfg.val_interval=1",
+            f"optim_wrapper.optimizer.lr={recovery_lr}",
+        ]
+        rec_proc = subprocess.run(rec_cmd, cwd=str(sscma_dir), capture_output=True, text=True)
+        for line in (rec_proc.stdout + "\n" + rec_proc.stderr).splitlines():
+            if line.strip():
+                emit("log", message=line.strip())
+        if rec_proc.returncode == 0:
+            rec_ckpts = (
+                sorted(recovery_dir.glob("best_*.pth"))
+                or sorted(recovery_dir.glob("epoch_*.pth"))
+                or sorted(recovery_dir.glob("*.pth"))
+            )
+            if rec_ckpts:
+                recovered_re_pruned = output_dir / "best_pruned_recovered.pth"
+                re_pct = apply_l1_weight_pruning(rec_ckpts[-1], args.prune_sparsity, recovered_re_pruned)
+                ckpt_to_export = recovered_re_pruned
+                emit(
+                    "log",
+                    message=f"[INFO] Post-pruning recovery complete ({re_pct}% Conv2d sparsity preserved): {ckpt_to_export.name}",
+                )
+        else:
+            emit("log", message="[WARN] Recovery fine-tune exited non-zero; exporting pruned checkpoint directly.")
 
     precision = "int8" if args.int8 else "float32"
     emit("log", message=f"[INFO] Running ModelAssistant tools/export.py ({precision} TFLite quantization)...")
@@ -361,7 +535,11 @@ def main():
         emit("error", message=f"ModelAssistant tools/export.py failed (exit {exp_proc.returncode}).")
         sys.exit(1)
 
-    tflite_files = sorted(output_dir.glob("*int8*.tflite")) or sorted(output_dir.glob("*.tflite"))
+    tflite_files = (
+        sorted(output_dir.glob(f"*{precision}*.tflite"))
+        or sorted(output_dir.glob("*int8*.tflite"))
+        or sorted(output_dir.glob("*.tflite"))
+    )
     if not tflite_files:
         emit("error", message="ModelAssistant tools/export.py produced no .tflite artifact.")
         sys.exit(1)
@@ -396,12 +574,12 @@ def main():
         sys.exit(1)
 
     sram_kb = None
-    sram_match = re.search(r"Total SRAM used\s+([0-9.]+)\s*KiB", vela_res.stdout)
+    sram_match = re.search(r"Total SRAM used\s+([0-9.]+)\s*KiB", vela_res.stdout, re.IGNORECASE)
     if sram_match:
         sram_kb = round(float(sram_match.group(1)), 1)
 
     latency_ms = None
-    lat_match = re.search(r"Batch Inference time\s+([0-9.]+)\s*ms", vela_res.stdout)
+    lat_match = re.search(r"(?:Batch\s+|Total\s+)?Inference\s+time\s+([0-9.]+)\s*ms", vela_res.stdout, re.IGNORECASE)
     if lat_match:
         latency_ms = round(float(lat_match.group(1)), 2)
 

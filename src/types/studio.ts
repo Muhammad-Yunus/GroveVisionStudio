@@ -140,7 +140,7 @@ export interface TrainingHyperparams {
   epochs: number;
   batchSize: number;
   learningRate: number;
-  inputSize: 192 | 240;
+  inputSize: 96 | 192 | 240;
   augmentFlip: boolean;
   augmentMosaic: boolean;
   pruneSparsity: number; // 0 = disabled, 0.2 = 20% L1 Conv2d weight pruning before export

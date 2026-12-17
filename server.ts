@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { execFileSync, spawn } from 'child_process';
@@ -677,6 +677,12 @@ async function startServer(): Promise<void> {
       if (hyperparams.int8Quantize) {
         workerArgs.push('--int8');
       }
+      if (hyperparams.augmentFlip === false) {
+        workerArgs.push('--no-augment-flip');
+      }
+      if (hyperparams.augmentMosaic === false) {
+        workerArgs.push('--no-augment-mosaic');
+      }
 
       const proc = spawn('python3', workerArgs, { shell: false });
 
@@ -831,6 +837,12 @@ async function startServer(): Promise<void> {
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
+  });
+
+  // JSON error handler for Multer / malformed JSON / API errors
+  app.use('/api', (err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    const status = err.message.includes('File too large') ? 413 : 400;
+    res.status(status).json({ error: err.message || 'API request failed' });
   });
 
   // Vite dev middleware or production static assets

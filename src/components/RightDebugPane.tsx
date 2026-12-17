@@ -125,6 +125,7 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
   const histCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastFrameTimeRef = useRef<number>(0);
   const fpsRef = useRef<number>(0);
+  const lastTrackedPayloadRef = useRef<SscmaInferencePayload | null>(null);
   const trackerStateRef = useRef<{
     nextId: number;
     tracks: ClientTrack[];
@@ -155,11 +156,18 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
     const roiNode = graph?.nodes.find((n) => n.data.kind === 'roi_zone_filter');
     const drawerNode = graph?.nodes.find((n) => n.data.kind === 'web_canvas_drawer');
 
+    if (!trackerNode && !counterNode) {
+      trackerStateRef.current = { nextId: 1, tracks: [], countIn: 0, countOut: 0 };
+      lastTrackedPayloadRef.current = null;
+    }
+
     const drawOverlays = (width: number, height: number) => {
       const boxes = applyClientNms(data?.boxes ?? [], confidenceThreshold, iouNms);
 
-      // Update client-side tracker & tripwire counter when Tracker or Counter block is active
-      if (trackerNode || counterNode) {
+      // Update client-side tracker & tripwire counter ONLY once per newly received inference frame
+      const isNewFrame = Boolean(latestPayload && lastTrackedPayloadRef.current !== latestPayload);
+      if ((trackerNode || counterNode) && isNewFrame) {
+        lastTrackedPayloadRef.current = latestPayload;
         const st = trackerStateRef.current;
         const maxDist = Number(trackerNode?.data.params.maxDistPx ?? 55);
         const maxMissed = Number(trackerNode?.data.params.maxMissedFrames ?? 6);

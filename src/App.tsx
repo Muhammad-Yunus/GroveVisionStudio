@@ -26,6 +26,7 @@ import { BottomConsole } from './components/BottomConsole';
 import { AiAssistantDrawer } from './components/AiAssistantDrawer';
 import {
   PRESET_NAMES,
+  createNodeDataFromKind,
   generateArduinoSketch,
   getPresetGraph,
   validateExecutionGraph,
@@ -344,8 +345,15 @@ export default function App() {
   const handleToggleTransport = () => {
     const nextTransport = hardwareConfig.transport === 'uart' ? 'i2c' : 'uart';
     const nextConfig: HardwareConfig = { ...hardwareConfig, transport: nextTransport };
+    const nextKind = nextTransport === 'i2c' ? 'sscma_i2c_client' : 'sscma_uart_client';
+    const oldKind = nextTransport === 'i2c' ? 'sscma_uart_client' : 'sscma_i2c_client';
+    const nextNodes = graph.nodes.map((n) =>
+      n.data.kind === oldKind ? { ...n, data: createNodeDataFromKind(nextKind) } : n,
+    );
+    const nextGraph = { ...graph, nodes: nextNodes };
     setHardwareConfig(nextConfig);
-    setInoCode(generateArduinoSketch(graph, nextConfig));
+    setGraph(nextGraph);
+    setInoCode(generateArduinoSketch(nextGraph, nextConfig));
     appendLog(
       'system',
       `Switched Grove Vision V2 ↔ XIAO ESP32S3 transport to ${nextTransport.toUpperCase()}.`,
@@ -476,6 +484,9 @@ export default function App() {
     if (resp.ok) {
       await refreshDataset();
       appendLog('system', 'Captured USB frame and saved to RustFS dataset.', 'success');
+    } else {
+      const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+      appendLog('system', errData.error || 'Failed to save captured USB frame.', 'error');
     }
   };
 
@@ -600,7 +611,11 @@ export default function App() {
   };
 
   const handleDeployAndFlash = async () => {
-    if (latestBuild?.status === 'succeeded' && latestBuild.rustfsAppBinKey) {
+    if (
+      latestBuild?.status === 'succeeded' &&
+      latestBuild.rustfsAppBinKey &&
+      latestBuild.sourceIno === inoCode
+    ) {
       await flashCompiledBuildToXiao({
         bootloaderKey: latestBuild.rustfsBootloaderKey,
         partitionsKey: latestBuild.rustfsPartitionsKey,
@@ -714,6 +729,7 @@ export default function App() {
         await flashTfliteViaXmodem({
           port,
           tfliteBytes: bytes,
+          fileName: label,
           onLog: (m) => appendLog('serial', m, 'info'),
           onProgress: (percent, sent, total) => {
             setXmodemProgress({

@@ -264,17 +264,19 @@ export class EspSerialMonitor {
       throw new Error('WebSerial API is unavailable. Use Chrome/Edge over HTTPS.');
     }
     if (!this.port) {
-      this.port = await nav.serial.requestPort();
-      return this.port;
+      return await nav.serial.requestPort();
     }
+    const portToFlash = this.port;
     this.reading = false;
     if (this.reader) {
       await this.reader.cancel().catch(() => {});
       this.reader.releaseLock();
       this.reader = null;
     }
-    await this.port.close().catch(() => {});
-    return this.port;
+    await portToFlash.close().catch(() => {});
+    this.port = null;
+    this.onDisconnect();
+    return portToFlash;
   }
 
   public async disconnect(): Promise<void> {

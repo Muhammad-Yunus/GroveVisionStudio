@@ -104,14 +104,20 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
   });
 
   const [annotatingSample, setAnnotatingSample] = useState<DatasetSampleRecord | null>(null);
+  const [annotCanvasDims, setAnnotCanvasDims] = useState<{ width: number; height: number }>({
+    width: 480,
+    height: 480,
+  });
   const [activeAnnotClassIdx, setActiveAnnotClassIdx] = useState(0);
   const [draftBoxes, setDraftBoxes] = useState<YoloBox[]>([]);
   const [drawStart, setDrawStart] = useState<{ x: number; y: number } | null>(null);
   const [drawCurrent, setDrawCurrent] = useState<{ x: number; y: number } | null>(null);
+  const [apiError, setApiError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const tfliteInputRef = useRef<HTMLInputElement | null>(null);
   const annotCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastAutoJumpedJobIdRef = useRef<string | null>(null);
 
   const samples = dataset.samples ?? [];
   const annotatedSamplesCount = samples.filter(
@@ -123,31 +129,45 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
   );
 
   useEffect(() => {
-    if (activeJob && activeJob.status === 'running' && step < 3) {
+    if (
+      activeJob &&
+      activeJob.status === 'running' &&
+      lastAutoJumpedJobIdRef.current !== activeJob.id
+    ) {
+      lastAutoJumpedJobIdRef.current = activeJob.id;
       setStep(3);
     }
-  }, [activeJob, step]);
+  }, [activeJob]);
 
-  // Draw Annotator Canvas whenever sample or draftBoxes changes
+  // Draw Annotator Canvas whenever sample or draftBoxes changes (preserving natural aspect ratio)
   useEffect(() => {
     if (!annotatingSample || !annotCanvasRef.current) return;
     const canvas = annotCanvasRef.current;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    let cancelled = false;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
-      canvas.width = 480;
-      canvas.height = 480;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      if (cancelled) return;
+      const nw = img.naturalWidth || 480;
+      const nh = img.naturalHeight || 480;
+      const targetW = 480;
+      const targetH = Math.max(180, Math.min(480, Math.round(480 * (nh / nw))));
+      if (annotCanvasDims.width !== targetW || annotCanvasDims.height !== targetH) {
+        setAnnotCanvasDims({ width: targetW, height: targetH });
+      }
+      canvas.width = targetW;
+      canvas.height = targetH;
+      ctx.clearRect(0, 0, targetW, targetH);
+      ctx.drawImage(img, 0, 0, targetW, targetH);
 
       for (const box of draftBoxes) {
-        const bx = (box.x - box.w / 2) * canvas.width;
-        const by = (box.y - box.h / 2) * canvas.height;
-        const bw = box.w * canvas.width;
-        const bh = box.h * canvas.height;
+        const bx = (box.x - box.w / 2) * targetW;
+        const by = (box.y - box.h / 2) * targetH;
+        const bw = box.w * targetW;
+        const bh = box.h * targetH;
         const color = CLASS_COLORS[box.classId % CLASS_COLORS.length];
 
         ctx.strokeStyle = color;
@@ -176,30 +196,46 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
       }
     };
     img.src = annotatingSample.imageUrl;
-  }, [annotatingSample, draftBoxes, drawStart, drawCurrent, dataset.classNames]);
+    return () => {
+      cancelled = true;
+    };
+  }, [annotatingSample, annotCanvasDims.width, annotCanvasDims.height, draftBoxes, drawStart, drawCurrent, dataset.classNames]);
 
   const handleAddClass = async () => {
     const clean = newClassName.trim();
     if (!clean || dataset.classNames.includes(clean)) return;
+    setApiError(null);
+    const prev = dataset;
     const next = {
       ...dataset,
       classNames: [...dataset.classNames, clean],
     };
     onUpdateDataset(next);
     setNewClassName('');
-    await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        projectId,
-        name: next.name,
-        classNames: next.classNames,
-      }),
-    });
+    try {
+      const resp = await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId,
+          name: next.name,
+          classNames: next.classNames,
+        }),
+      });
+      if (!resp.ok) {
+        const payload = await resp.json().catch(() => ({}));
+        onUpdateDataset(prev);
+        setApiError(payload.error || `Failed to save class (${resp.status})`);
+      }
+    } catch (err) {
+      onUpdateDataset(prev);
+      setApiError((err as Error).message || 'Network error while saving class');
+    }
   };
 
   const handleUploadFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    setApiError(null);
     for (const file of Array.from(files)) {
       const dims = await readImageDimensions(file);
       const fd = new FormData();
@@ -210,10 +246,14 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
       fd.append('image', file);
       // Uploaded images start unannotated so the user draws exact bounding boxes in the Annotator
       fd.append('yoloAnnotations', '[]');
-      await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}/samples`, {
+      const resp = await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}/samples`, {
         method: 'POST',
         body: fd,
       });
+      if (!resp.ok) {
+        const payload = await resp.json().catch(() => ({}));
+        setApiError(payload.error || `Failed to upload ${file.name} (${resp.status})`);
+      }
     }
     await onRefreshDataset();
   };
@@ -224,9 +264,10 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
     setActiveAnnotClassIdx(defaultClassIdx);
   };
 
-  const saveCurrentAnnotation = async (): Promise<void> => {
-    if (!annotatingSample) return;
-    await fetch(`/api/samples/${encodeURIComponent(annotatingSample.id)}`, {
+  const saveCurrentAnnotation = async (): Promise<boolean> => {
+    if (!annotatingSample) return false;
+    setApiError(null);
+    const resp = await fetch(`/api/samples/${encodeURIComponent(annotatingSample.id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -234,12 +275,18 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
         split: annotatingSample.split,
       }),
     });
+    if (!resp.ok) {
+      const payload = await resp.json().catch(() => ({}));
+      setApiError(payload.error || `Failed to save annotation (${resp.status})`);
+      return false;
+    }
     await onRefreshDataset();
+    return true;
   };
 
   const handleSaveAndClose = async () => {
-    await saveCurrentAnnotation();
-    setAnnotatingSample(null);
+    const ok = await saveCurrentAnnotation();
+    if (ok) setAnnotatingSample(null);
   };
 
   const handleNavigateSample = async (delta: number) => {
@@ -254,7 +301,13 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
   };
 
   const handleDeleteSample = async (sampleId: string) => {
-    await fetch(`/api/samples/${encodeURIComponent(sampleId)}`, { method: 'DELETE' });
+    setApiError(null);
+    const resp = await fetch(`/api/samples/${encodeURIComponent(sampleId)}`, { method: 'DELETE' });
+    if (!resp.ok) {
+      const payload = await resp.json().catch(() => ({}));
+      setApiError(payload.error || `Failed to delete sample (${resp.status})`);
+      return;
+    }
     await onRefreshDataset();
   };
 
@@ -354,21 +407,37 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
         accept="image/jpeg,image/png,image/webp"
         multiple
         className="hidden"
-        onChange={(e) => void handleUploadFiles(e.target.files)}
+        onChange={(e) => {
+          void handleUploadFiles(e.target.files);
+          e.currentTarget.value = '';
+        }}
       />
       <input
         ref={tfliteInputRef}
         type="file"
-        accept=".tflite"
+        accept=".img,.bin,.tflite"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) void onFlashVelaModel({ localFile: f });
+          e.currentTarget.value = '';
         }}
       />
 
       {/* Step Content */}
       <div className="p-4 space-y-4 flex-1">
+        {apiError && (
+          <div className="flex items-center justify-between px-3 py-2 rounded border border-[#F1BBBC] bg-[#FDE7E9] text-[#A4262C] text-[11px]">
+            <span>{apiError}</span>
+            <button
+              type="button"
+              onClick={() => setApiError(null)}
+              className="p-0.5 hover:bg-black/5 rounded"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
         {step === 1 && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -553,7 +622,12 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                     setModelArch(nextArch);
                     setHyperparams((h) => ({
                       ...h,
-                      inputSize: nextArch === 'swift_yolo_240' ? 240 : 192,
+                      inputSize:
+                        nextArch === 'swift_yolo_240'
+                          ? 240
+                          : nextArch === 'fomo_mobilenetv2'
+                            ? 96
+                            : 192,
                     }));
                   }}
                   className="w-full px-2.5 py-1.5 rounded border border-[#D2D0CE] bg-white focus:border-[#0078D4] focus:outline-none"
@@ -627,17 +701,43 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                 </select>
               </label>
 
-              <label className="flex items-center gap-2 pt-5 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={hyperparams.int8Quantize}
-                  onChange={(e) =>
-                    setHyperparams((h) => ({ ...h, int8Quantize: e.target.checked }))
-                  }
-                  className="accent-[#0078D4]"
-                />
-                <span className="text-[12px] text-[#201F1E]">INT8 PTQ + Ethos-U55 Vela</span>
-              </label>
+              <div className="flex flex-wrap items-center gap-4 pt-5">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={hyperparams.int8Quantize}
+                    onChange={(e) =>
+                      setHyperparams((h) => ({ ...h, int8Quantize: e.target.checked }))
+                    }
+                    className="accent-[#0078D4]"
+                  />
+                  <span className="text-[12px] text-[#201F1E]">INT8 PTQ + Ethos-U55 Vela</span>
+                </label>
+
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={hyperparams.augmentFlip}
+                    onChange={(e) =>
+                      setHyperparams((h) => ({ ...h, augmentFlip: e.target.checked }))
+                    }
+                    className="accent-[#0078D4]"
+                  />
+                  <span className="text-[11px] text-[#323130]">Flip</span>
+                </label>
+
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={hyperparams.augmentMosaic}
+                    onChange={(e) =>
+                      setHyperparams((h) => ({ ...h, augmentMosaic: e.target.checked }))
+                    }
+                    className="accent-[#0078D4]"
+                  />
+                  <span className="text-[11px] text-[#323130]">Mosaic</span>
+                </label>
+              </div>
             </div>
           </div>
         )}
@@ -691,7 +791,11 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                 {/* mAP50 Chart */}
                 <div className="p-2.5 rounded border border-[#EDEBE9] bg-[#FAF9F8]">
                   <div className="flex items-center justify-between text-[11px] mb-1">
-                    <span className="text-[#605E5C]">coco/bbox_mAP_50</span>
+                    <span className="text-[#605E5C]">
+                      {(activeJob?.modelArch ?? modelArch) === 'fomo_mobilenetv2'
+                        ? 'FOMO Score (F1 / Prec)'
+                        : 'coco/bbox_mAP_50'}
+                    </span>
                     <span className="font-mono-tabular font-semibold text-[#201F1E]">
                       {activeJob && mapPoints.length > 0 ? activeJob.metrics.latestMap50.toFixed(3) : '—'}
                     </span>
@@ -758,10 +862,10 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-[13px] font-semibold text-[#201F1E]">
-                  4. Flash Compiled *_vela.tflite to Grove Vision AI V2 (WE2 XMODEM)
+                  4. Deploy *_vela.tflite / WiseEye2 Combined .img to Grove Vision AI V2
                 </h3>
                 <p className="text-[11px] text-[#605E5C]">
-                  Click Flash below and press the physical <strong>RST</strong> button on Grove Vision AI V2 when prompted to enter Himax WiseEye2 XMODEM bootloader mode (option 1).
+                  Browser WebSerial (WE2 ROM Option 1 @ 0x000000) flashes combined <span className="font-mono-tabular">.img</span> images safely. Standalone <span className="font-mono-tabular">*_vela.tflite</span> files are blocked from overwriting <span className="font-mono-tabular">0x000000</span> and should be flashed to offset <span className="font-mono-tabular">0xB7B000</span> via <span className="font-mono-tabular">xmodem_send.py</span> below.
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -771,7 +875,7 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] whitespace-nowrap"
                 >
                   <Upload className="w-3.5 h-3.5 text-[#0078D4]" />
-                  <span>Select Local _vela.tflite</span>
+                  <span>Flash Local .img / .tflite</span>
                 </button>
                 <button
                   type="button"
@@ -878,23 +982,29 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
               </div>
             </div>
 
-            <div className="p-4 grid grid-cols-1 md:grid-cols-[480px_1fr] gap-4">
+            <div className="p-4 grid grid-cols-1 md:grid-cols-[480px_1fr] gap-4 items-start">
               <canvas
                 ref={annotCanvasRef}
-                width={480}
-                height={480}
+                width={annotCanvasDims.width}
+                height={annotCanvasDims.height}
                 onMouseDown={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
-                  const x = ((e.clientX - rect.left) / rect.width) * 480;
-                  const y = ((e.clientY - rect.top) / rect.height) * 480;
+                  const x = ((e.clientX - rect.left) / rect.width) * annotCanvasDims.width;
+                  const y = ((e.clientY - rect.top) / rect.height) * annotCanvasDims.height;
                   setDrawStart({ x, y });
                   setDrawCurrent({ x, y });
                 }}
                 onMouseMove={(e) => {
                   if (!drawStart) return;
                   const rect = e.currentTarget.getBoundingClientRect();
-                  const x = Math.max(0, Math.min(480, ((e.clientX - rect.left) / rect.width) * 480));
-                  const y = Math.max(0, Math.min(480, ((e.clientY - rect.top) / rect.height) * 480));
+                  const x = Math.max(
+                    0,
+                    Math.min(annotCanvasDims.width, ((e.clientX - rect.left) / rect.width) * annotCanvasDims.width),
+                  );
+                  const y = Math.max(
+                    0,
+                    Math.min(annotCanvasDims.height, ((e.clientY - rect.top) / rect.height) * annotCanvasDims.height),
+                  );
                   setDrawCurrent({ x, y });
                 }}
                 onMouseUp={() => {
@@ -911,17 +1021,17 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                         id: `box_${Date.now()}`,
                         classId: activeAnnotClassIdx,
                         className: clsName,
-                        x: (rx + rw / 2) / 480,
-                        y: (ry + rh / 2) / 480,
-                        w: rw / 480,
-                        h: rh / 480,
+                        x: (rx + rw / 2) / annotCanvasDims.width,
+                        y: (ry + rh / 2) / annotCanvasDims.height,
+                        w: rw / annotCanvasDims.width,
+                        h: rh / annotCanvasDims.height,
                       },
                     ]);
                   }
                   setDrawStart(null);
                   setDrawCurrent(null);
                 }}
-                className="w-full aspect-square rounded border border-[#D2D0CE] cursor-crosshair bg-[#FAF9F8]"
+                className="w-full h-auto rounded border border-[#D2D0CE] cursor-crosshair bg-[#FAF9F8]"
               />
 
               <div className="flex flex-col justify-between space-y-3">

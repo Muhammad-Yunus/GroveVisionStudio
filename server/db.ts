@@ -73,6 +73,24 @@ export async function initDatabase(): Promise<{ postgresConnected: boolean }> {
 
   if (!host || !database || !user || host === 'your-postgres-host') {
     postgresReady = false;
+    const store = readLocalStore();
+    let changed = false;
+    for (const j of store.trainingJobs) {
+      if (j.status === 'queued' || j.status === 'running' || j.status === 'compiling_vela') {
+        j.status = 'failed';
+        j.logs = [...(j.logs || []), '[SYSTEM] Marked failed after server restart.'].slice(-200);
+        j.updatedAt = new Date().toISOString();
+        changed = true;
+      }
+    }
+    for (const b of store.firmwareBuilds) {
+      if (b.status === 'queued' || b.status === 'compiling') {
+        b.status = 'failed';
+        b.compilerLog = `${b.compilerLog ? b.compilerLog + '\n' : ''}[SYSTEM] Build interrupted by server restart.`;
+        changed = true;
+      }
+    }
+    if (changed) writeLocalStore(store);
     return { postgresConnected: false };
   }
 
@@ -144,6 +162,16 @@ export async function initDatabase(): Promise<{ postgresConnected: boolean }> {
         compiler_log TEXT NOT NULL DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+    `);
+    await pgPool.query(`
+      UPDATE training_jobs
+      SET status = 'failed', updated_at = NOW()
+      WHERE status IN ('queued', 'running', 'compiling_vela');
+    `);
+    await pgPool.query(`
+      UPDATE firmware_builds
+      SET status = 'failed'
+      WHERE status IN ('queued', 'compiling');
     `);
     pgDb = drizzle(pgPool, { schema });
     postgresReady = true;
