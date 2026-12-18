@@ -927,6 +927,16 @@ export function generateArduinoSketch(
   const sdaPin = Number(i2cNode?.data.params.sdaPin ?? hardware.i2cSdaPin ?? 5);
   const sclPin = Number(i2cNode?.data.params.sclPin ?? hardware.i2cSclPin ?? 6);
   const i2cClock = Number(i2cNode?.data.params.clockHz ?? 400000);
+  const rawI2cAddr = String(i2cNode?.data.params.i2cAddress ?? '0x62').trim();
+  const parsedI2cAddr =
+    rawI2cAddr.startsWith('0x') || rawI2cAddr.startsWith('0X')
+      ? parseInt(rawI2cAddr, 16)
+      : parseInt(rawI2cAddr, 10);
+  const i2cAddrHex = `0x${(
+    Number.isFinite(parsedI2cAddr) && parsedI2cAddr > 0 && parsedI2cAddr <= 127
+      ? parsedI2cAddr
+      : 0x62
+  ).toString(16)}`;
 
   const ssid = escapeCppString(
     String(webNode?.data.params.ssid ?? wifiNode?.data.params.ssid ?? hardware.wifiSsid ?? 'Grove_Studio_AP'),
@@ -1165,7 +1175,6 @@ export function generateArduinoSketch(
     lines.push('');
     lines.push('void updateTracker(const std::vector<DetectedObj>& dets) {');
     lines.push('  bool detUsed[64] = {false};');
-    lines.push('  bool trackMatched[MAX_TRACKS] = {false};');
     lines.push('  for (int ti = 0; ti < MAX_TRACKS; ti++) {');
     lines.push('    if (!tracks[ti].active) continue;');
     lines.push('    int bestDi = -1;');
@@ -1183,7 +1192,6 @@ export function generateArduinoSketch(
     lines.push('    }');
     lines.push('    if (bestDi >= 0) {');
     lines.push('      detUsed[bestDi] = true;');
-    lines.push('      trackMatched[ti] = true;');
     lines.push('      const auto& d = dets[bestDi];');
     lines.push('      tracks[ti].prevX = tracks[ti].x;');
     lines.push('      tracks[ti].prevY = tracks[ti].y;');
@@ -1284,7 +1292,7 @@ export function generateArduinoSketch(
     lines.push(`  // @node ${i2cNode.id}`);
     lines.push(`  Wire.begin(${sdaPin}, ${sclPin});`);
     lines.push(`  Wire.setClock(${i2cClock});`);
-    lines.push('  while (!AI.begin(&Wire)) {');
+    lines.push(`  while (!AI.begin(&Wire, -1, ${i2cAddrHex}, 2, ${i2cClock})) {`);
     lines.push('    Serial.println("[SSCMA] Waiting for Grove Vision V2 over I2C...");');
     lines.push('    delay(500);');
     lines.push('  }');
@@ -1292,7 +1300,7 @@ export function generateArduinoSketch(
     lines.push(`  // @node ${uartNode?.id ?? 'transport_uart'}`);
     lines.push('  GroveSerial.setRxBufferSize(16384);');
     lines.push(`  GroveSerial.begin(${baudRate}, SERIAL_8N1, ${rxPin}, ${txPin});`);
-    lines.push('  while (!AI.begin(&GroveSerial)) {');
+    lines.push(`  while (!AI.begin(&GroveSerial, -1, ${baudRate})) {`);
     lines.push('    Serial.println("[SSCMA] Waiting for Grove Vision V2 over UART...");');
     lines.push('    delay(500);');
     lines.push('  }');
@@ -1371,18 +1379,18 @@ export function generateArduinoSketch(
   lines.push('    std::vector<DetectedObj> dets;');
 
   if (aiNode?.data.kind === 'pose_estimation') {
-    lines.push('    for (int i = 0; i < AI.keypoints().size(); i++) {');
+    lines.push('    for (int i = 0; i < (int)AI.keypoints().size(); i++) {');
     lines.push('      auto &kp = AI.keypoints()[i];');
     lines.push('      dets.push_back({(int)kp.box.x, (int)kp.box.y, (int)kp.box.w, (int)kp.box.h, (int)kp.box.score, (int)kp.box.target});');
     lines.push('    }');
-    lines.push('    for (int i = 0; i < AI.points().size(); i++) {');
+    lines.push('    for (int i = 0; i < (int)AI.points().size(); i++) {');
     lines.push('      auto &pt = AI.points()[i];');
     lines.push('      dets.push_back({(int)pt.x, (int)pt.y, 12, 12, (int)pt.score, (int)pt.target});');
     lines.push('    }');
   } else if (aiNode?.data.kind === 'image_classification') {
     lines.push('    // Classification uses AI.classes() directly (no synthetic bounding boxes)');
   } else {
-    lines.push('    for (int i = 0; i < AI.boxes().size(); i++) {');
+    lines.push('    for (int i = 0; i < (int)AI.boxes().size(); i++) {');
     lines.push('      auto &box = AI.boxes()[i];');
     lines.push('      dets.push_back({(int)box.x, (int)box.y, (int)box.w, (int)box.h, (int)box.score, (int)box.target});');
     lines.push('    }');
@@ -1458,6 +1466,7 @@ export function generateArduinoSketch(
     lines.push('        lineCrossEvent = true;');
     lines.push('      }');
     lines.push('    }');
+    lines.push('    (void)lineCrossEvent;');
   }
 
   if (aiNode?.data.kind === 'image_classification') {
@@ -1474,10 +1483,12 @@ export function generateArduinoSketch(
     lines.push('    bool triggerMatch = clsMatch || !dets.empty();');
     lines.push('    bool gpioMatch = false;');
     lines.push(`    for (int i = 0; i < (int)AI.classes().size() && i < ${topK}; i++) if ((int)AI.classes()[i].score >= ${gpioMinScore}) gpioMatch = true;`);
+    lines.push('    (void)triggerMatch; (void)gpioMatch;');
   } else {
     lines.push('    bool triggerMatch = !dets.empty();');
-    lines.push(`    bool gpioMatch = false;`);
+    lines.push('    bool gpioMatch = false;');
     lines.push(`    for (const auto& d : dets) if (d.score >= ${gpioMinScore}) gpioMatch = true;`);
+    lines.push('    (void)triggerMatch; (void)gpioMatch;');
   }
 
   if (debounceNode) {
@@ -1510,7 +1521,8 @@ export function generateArduinoSketch(
     lines.push('    bool firstT = true;');
     lines.push('    for (int ti = 0; ti < MAX_TRACKS; ti++) {');
     lines.push('      if (!tracks[ti].active || tracks[ti].missed > 0) continue;');
-    lines.push('      if (!firstT) tracksJson += ","; firstT = false;');
+    lines.push('      if (!firstT) tracksJson += ",";');
+    lines.push('      firstT = false;');
     lines.push('      tracksJson += "{\\"id\\":" + String(tracks[ti].id) + ",\\"x\\":" + String((int)tracks[ti].x) + ",\\"y\\":" + String((int)tracks[ti].y) + ",\\"vx\\":" + String(tracks[ti].vx, 1) + ",\\"vy\\":" + String(tracks[ti].vy, 1) + ",\\"age\\":" + String(tracks[ti].age) + ",\\"trail\\":[";');
     lines.push('      for (int k = 0; k < tracks[ti].trailLen; k++) {');
     lines.push('        if (k > 0) tracksJson += ",";');
@@ -1694,7 +1706,7 @@ export function generateArduinoSketch(
     if (counterNode && !roiNode) {
       lines.push('    hookCondition = lineCrossEvent;');
     } else if (aiNode?.data.kind === 'image_classification') {
-      lines.push(`    for (int i = 0; i < AI.classes().size(); i++) if ((int)AI.classes()[i].score >= ${hookMinScore}) hookCondition = true;`);
+      lines.push(`    for (int i = 0; i < (int)AI.classes().size(); i++) if ((int)AI.classes()[i].score >= ${hookMinScore}) hookCondition = true;`);
       if (debounceNode) lines.push('    hookCondition = hookCondition && debouncedActive;');
     } else {
       lines.push(`    for (const auto& d : dets) if (d.score >= ${hookMinScore}) hookCondition = true;`);

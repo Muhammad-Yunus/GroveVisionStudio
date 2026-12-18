@@ -168,15 +168,15 @@ flowchart LR
 
 ### Prerequisites
 - **Node.js 20+** (Node 22 LTS recommended) & `npm`
-- **Python 3.10+** (with PyTorch, `ethos-u-vela`, and `ModelAssistant` if running ML training locally)
-- **`arduino-cli`** with `esp32:esp32` core and `Seeed_Arduino_SSCMA` library (if compiling firmware locally)
+- **Python 3.10+** (with PyTorch, `ethos-u-vela`, `onnx2tf`, and `ModelAssistant` if running ML training locally)
+- **`arduino-cli`** with `esp32:esp32` core, `ArduinoJson`, and `Seeed Arduino SSCMA` library (if compiling firmware locally)
 - Chromium-based browser (**Chrome** or **Edge**) over **HTTPS** or `http://localhost` for WebSerial access
 
 ### Local Setup & Production Build
 
-1. **Install dependencies**:
+1. **Install dependencies** (include devDependencies for `vite` & `tsc` even if `NODE_ENV=production` is set):
    ```bash
-   npm install --legacy-peer-deps
+   NPM_CONFIG_PRODUCTION=false npm install --include=dev --legacy-peer-deps
    ```
 
 2. **Configure environment variables**:
@@ -211,16 +211,18 @@ WebSerial (`navigator.serial`) requires an HTTPS origin when accessed remotely. 
 1. Click **Open in Colab** above (or upload/clone this repository into Google Colab and select **Runtime -> Change runtime type -> T4 GPU**).
 2. Open **`Grove_Vision_Studio_Colab_Runtime.ipynb`** and set your `NGROK_AUTHTOKEN` (plus optional `DB_*`, `RUSTFS_*`, and `GEMINI_API_KEY` values).
 3. Run the notebook cells sequentially:
-   - Installs **Node.js 22** and runs `npm install --legacy-peer-deps`
-   - Installs **`arduino-cli`**, the `esp32:esp32` board core, `Seeed_Arduino_SSCMA`, and `ESP32Servo`
-   - Clones **Seeed-Studio/ModelAssistant** (`SSCMA`), installs **`ethos-u-vela`**, and verifies `server/workers/train_sscma.py`
-   - Builds the Vite bundle (`npm run build`) and starts the production Express + worker server (`npm start` on port `3000`)
+   - Installs **Node.js 22 LTS** and runs `NPM_CONFIG_PRODUCTION=false npm install --include=dev --legacy-peer-deps`
+   - Installs **`arduino-cli`**, the `esp32:esp32` board core, `ArduinoJson`, and **`Seeed Arduino SSCMA`** (with XIAO ESP32S3 smoke compile)
+   - Clones **Seeed-Studio/ModelAssistant** (`SSCMA`), installs `onnx2tf` + **`ethos-u-vela`**, and verifies Python worker imports (`server/workers/train_sscma.py`)
+   - Bootstraps `.env`, validates `npm run lint && npm run build`, and starts the production Express + worker server (`npm start` on port `3000`)
    - Launches a **`pyngrok`** HTTPS tunnel and prints the public `https://*.ngrok-free.app` IDE URL.
 
 ### Option B: Cloudflare Tunnel on Colab / Linux GPU Server
 If you prefer Cloudflare Quick Tunnels instead of ngrok, run the bundled setup script:
 ```bash
 chmod +x colab_setup.sh
-./colab_setup.sh
+./colab_setup.sh               # Full setup + build + server + Cloudflare HTTPS tunnel
+# Or install & verify everything without starting the tunnel:
+./colab_setup.sh --setup-only
 ```
-This provisions Node 20+, `arduino-cli`, `ModelAssistant`, `ethos-u-vela`, builds the app, starts the Express server on port `3000`, and exposes an HTTPS `trycloudflare.com` URL.
+This provisions Node 22+, `arduino-cli` + smoke-compile, `ModelAssistant` + `ethos-u-vela`, `.env`, builds & verifies the app, starts the Express server on port `3000` (with `/api/health` readiness check), and exposes an HTTPS `trycloudflare.com` URL.

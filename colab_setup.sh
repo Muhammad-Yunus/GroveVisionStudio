@@ -1,49 +1,288 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== Grove Vision Studio — Google Colab T4 GPU Setup ==="
+SETUP_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --setup-only) SETUP_ONLY=1 ;;
+    *)
+      echo "Unknown option: $arg (supported: --setup-only)" >&2
+      exit 1
+      ;;
+  esac
+done
 
-# 1. Install system tools & Node.js 22 if missing
-if ! command -v node >/dev/null 2>&1; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y nodejs
+echo "================================================================"
+echo " Grove Vision Studio — Resilient Environment & Runtime Setup"
+echo "================================================================"
+
+run_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -E "$@"
+  else
+    echo "[ERROR] Root/sudo privileges required for: $*" >&2
+    return 1
+  fi
+}
+
+retry_cmd() {
+  local attempts=3
+  local delay=3
+  local n=1
+  while true; do
+    if "$@"; then
+      return 0
+    fi
+    if [ "$n" -ge "$attempts" ]; then
+      echo "[ERROR] Command failed after ${attempts} attempts: $*" >&2
+      return 1
+    fi
+    echo "[WARN] Attempt ${n}/${attempts} failed; retrying in ${delay}s: $*"
+    sleep "$delay"
+    n=$((n + 1))
+    delay=$((delay * 2))
+  done
+}
+
+# 0. Resolve project root (works inside cloned repo or standalone execution)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_URL="${REPO_URL:-https://github.com/Muhammad-Yunus/Grove-Vision-Studio.git}"
+APP_DIR="${APP_DIR:-/content/Grove-Vision-Studio}"
+
+if [ -f "$SCRIPT_DIR/package.json" ] && [ -f "$SCRIPT_DIR/server.ts" ]; then
+  APP_DIR="$SCRIPT_DIR"
+elif [ -f "$PWD/package.json" ] && [ -f "$PWD/server.ts" ]; then
+  APP_DIR="$PWD"
+elif [ ! -f "$APP_DIR/package.json" ]; then
+  echo "[0/6] Cloning Grove Vision Studio into $APP_DIR..."
+  retry_cmd git clone "$REPO_URL" "$APP_DIR"
+fi
+cd "$APP_DIR"
+echo "[0/6] Project directory: $APP_DIR"
+
+# 1. System base tools & Python >= 3.10 check
+echo "[1/6] Checking system packages..."
+if command -v apt-get >/dev/null 2>&1; then
+  NEED_APT=0
+  for cmd in curl git unzip xz python3 gpg; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      NEED_APT=1
+      break
+    fi
+  done
+  if [ "$NEED_APT" -eq 1 ] || [ ! -d /etc/ssl/certs ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    run_root dpkg --configure -a >/dev/null 2>&1 || true
+    retry_cmd run_root apt-get update -y
+    retry_cmd run_root apt-get install -y --no-install-recommends \
+      ca-certificates curl git gnupg unzip xz-utils psmisc python3 python3-pip python3-venv
+  fi
 fi
 
-# 2. Install arduino-cli + ESP32-S3 core + Seeed_Arduino_SSCMA
-if ! command -v arduino-cli >/dev/null 2>&1; then
-  curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
+# 2. Node.js >= 20 (Node 22 LTS)
+echo "[2/6] Checking Node.js (>= 20 required for Vite 8 & tsx)..."
+NODE_MAJOR=0
+if command -v node >/dev/null 2>&1; then
+  NODE_MAJOR="$(node -v | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
 fi
-
-arduino-cli config init --overwrite || true
-arduino-cli config set board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
-arduino-cli core update-index
-arduino-cli core install esp32:esp32
-arduino-cli lib install "Seeed_Arduino_SSCMA"
-
-# 3. Clone Seeed-Studio/ModelAssistant & install Arm Ethos-U Vela + ONNX2TF
-SSCMA_DIR="${SSCMA_DIR:-/content/ModelAssistant}"
-if [ ! -d "$SSCMA_DIR" ]; then
-  git clone --depth 1 https://github.com/Seeed-Studio/ModelAssistant.git "$SSCMA_DIR"
+if [ "$NODE_MAJOR" -lt 20 ]; then
+  echo "Installing Node.js 22 LTS (current major=$NODE_MAJOR)..."
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    # Remove old Ubuntu libnode packages that conflict with NodeSource Node 22
+    run_root apt-get remove -y libnode-dev libnode72 nodejs-doc >/dev/null 2>&1 || true
+    curl -fsSL https://deb.nodesource.com/setup_22.x | run_root bash -
+    retry_cmd run_root apt-get install -y nodejs
+  else
+    echo "[ERROR] Node.js >= 20 is required and apt-get is unavailable. Please install Node.js 22+." >&2
+    exit 1
+  fi
 fi
-pip install -q -r "$SSCMA_DIR/requirements.txt"
-pip install -q six "onnx2tf>=2.5.0,<=2.6.8" onnx-graphsurgeon sng4onnx sne4onnx onnxoptimizer ai-edge-litert flatbuffers
-pip install -q -e "$SSCMA_DIR" --no-deps || true
-
-# 4. Install Cloudflared for HTTPS tunnel (required for browser WebSerial API)
-if ! command -v cloudflared >/dev/null 2>&1; then
-  curl -L --output /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-  chmod +x /usr/local/bin/cloudflared
+NODE_MAJOR="$(node -v | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
+if [ "$NODE_MAJOR" -lt 20 ]; then
+  echo "[ERROR] Node.js upgrade failed (detected $(node -v))." >&2
+  exit 1
 fi
+echo "  Node: $(node -v) | npm: $(npm -v)"
 
-# 5. Build Grove Vision Studio frontend & start Express backend on port 3000
-npm install --legacy-peer-deps
+# 3. Bootstrap .env + install npm dependencies + TypeScript/Vite build check
+echo "[3/6] Installing Node dependencies & verifying frontend/server build..."
+if [ ! -f ".env" ] && [ -f ".env.example" ]; then
+  cp .env.example .env
+  echo "  Created .env from .env.example"
+fi
+mkdir -p .data
+
+retry_cmd env NPM_CONFIG_PRODUCTION=false npm install --include=dev --legacy-peer-deps --no-audit --no-fund
+npx tsx --version >/dev/null
+npx vite --version >/dev/null
+npm run lint
 npm run build
+if [ ! -f "dist/index.html" ]; then
+  echo "[ERROR] npm run build completed without dist/index.html!" >&2
+  exit 1
+fi
+echo "  [OK] TypeScript check, tsx runtime, and Vite production bundle verified."
 
-echo "Starting Grove Vision Studio server on :3000..."
-PORT=3000 NODE_ENV=production npx tsx server.ts &
+# 4. Install arduino-cli + esp32:esp32 core + Seeed Arduino SSCMA + smoke-compile
+echo "[4/6] Installing arduino-cli, ESP32-S3 core, and Seeed Arduino SSCMA..."
+ARDUINO_BIN_DIR="/usr/local/bin"
+if [ ! -w "$ARDUINO_BIN_DIR" ] && [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
+  ARDUINO_BIN_DIR="$HOME/.local/bin"
+  mkdir -p "$ARDUINO_BIN_DIR"
+  export PATH="$ARDUINO_BIN_DIR:$PATH"
+fi
+
+if ! command -v arduino-cli >/dev/null 2>&1; then
+  TMP_ACLI="$(mktemp -d)"
+  curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh -o "$TMP_ACLI/install.sh"
+  run_root env BINDIR="$ARDUINO_BIN_DIR" sh "$TMP_ACLI/install.sh"
+  rm -rf "$TMP_ACLI"
+fi
+
+ARDUINO_CLI_PATH="$(command -v arduino-cli || echo "$ARDUINO_BIN_DIR/arduino-cli")"
+export ARDUINO_CLI_PATH
+if [ ! -x "$ARDUINO_CLI_PATH" ]; then
+  echo "[ERROR] arduino-cli binary missing after installation." >&2
+  exit 1
+fi
+
+"$ARDUINO_CLI_PATH" config init --overwrite >/dev/null 2>&1 || true
+"$ARDUINO_CLI_PATH" config set board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+"$ARDUINO_CLI_PATH" config set network.connection_timeout 600s
+"$ARDUINO_CLI_PATH" config set library.enable_unsafe_install true
+
+retry_cmd "$ARDUINO_CLI_PATH" core update-index
+retry_cmd "$ARDUINO_CLI_PATH" core install esp32:esp32
+retry_cmd "$ARDUINO_CLI_PATH" lib install "ArduinoJson"
+if ! "$ARDUINO_CLI_PATH" lib install "Seeed Arduino SSCMA"; then
+  echo "  Registry lookup failed; installing Seeed_Arduino_SSCMA directly from GitHub..."
+  retry_cmd "$ARDUINO_CLI_PATH" lib install --git-url https://github.com/Seeed-Studio/Seeed_Arduino_SSCMA.git
+fi
+
+"$ARDUINO_CLI_PATH" board details -b esp32:esp32:XIAO_ESP32S3 >/dev/null
+
+# Smoke-compile minimal sketch so core/library/partition issues surface right now
+SMOKE_DIR="/tmp/gvs_smoke_ino/smoke_xiao"
+mkdir -p "$SMOKE_DIR" "$SMOKE_DIR/out"
+cat <<'EOF' > "$SMOKE_DIR/smoke_xiao.ino"
+#include <Arduino.h>
+#include <Seeed_Arduino_SSCMA.h>
+SSCMA AI;
+void setup() { Serial.begin(115200); }
+void loop() {}
+EOF
+if ! "$ARDUINO_CLI_PATH" compile --fqbn esp32:esp32:XIAO_ESP32S3:PartitionScheme=default_8MB --output-dir "$SMOKE_DIR/out" "$SMOKE_DIR" >/dev/null 2>&1; then
+  "$ARDUINO_CLI_PATH" compile --fqbn esp32:esp32:XIAO_ESP32S3 --output-dir "$SMOKE_DIR/out" "$SMOKE_DIR"
+fi
+if ! ls "$SMOKE_DIR/out"/*.bin >/dev/null 2>&1; then
+  echo "[ERROR] XIAO ESP32S3 smoke compilation produced no .bin files." >&2
+  rm -rf /tmp/gvs_smoke_ino
+  exit 1
+fi
+rm -rf /tmp/gvs_smoke_ino
+echo "  [OK] arduino-cli verified ($("$ARDUINO_CLI_PATH" version)) & XIAO ESP32S3 smoke compile passed."
+
+# 5. Python + ModelAssistant (SSCMA) + onnx2tf + Arm Ethos-U Vela
+echo "[5/6] Installing ModelAssistant (SSCMA) + Arm Ethos-U Vela worker toolchain..."
+PYTHON_BIN="${SSCMA_PYTHON:-$(command -v python3)}"
+PY_OK="$("$PYTHON_BIN" -c 'import sys; print(1 if sys.version_info >= (3, 10) else 0)')"
+if [ "$PY_OK" != "1" ]; then
+  echo "[ERROR] Python >= 3.10 required for ModelAssistant & Vela (found $("$PYTHON_BIN" --version))." >&2
+  exit 1
+fi
+
+SSCMA_DIR="${SSCMA_DIR:-/content/ModelAssistant}"
+export SSCMA_DIR
+if [ -d "$SSCMA_DIR" ] && [ ! -f "$SSCMA_DIR/tools/train.py" ]; then
+  echo "  [WARN] Existing $SSCMA_DIR is incomplete; refreshing clone..."
+  rm -rf "$SSCMA_DIR"
+fi
+if [ ! -d "$SSCMA_DIR" ]; then
+  retry_cmd git clone --depth 1 https://github.com/Seeed-Studio/ModelAssistant.git "$SSCMA_DIR"
+fi
+
+export PIP_DISABLE_PIP_VERSION_CHECK=1
+"$PYTHON_BIN" -m pip install -q --upgrade pip setuptools wheel packaging pyserial
+retry_cmd "$PYTHON_BIN" -m pip install -q --prefer-binary --upgrade-strategy only-if-needed -r "$SSCMA_DIR/requirements.txt"
+retry_cmd "$PYTHON_BIN" -m pip install -q --prefer-binary --upgrade-strategy only-if-needed \
+  "numpy>=1.23.0,<2.3.0" six "onnx2tf>=2.5.0,<=2.6.8" onnx-graphsurgeon sng4onnx sne4onnx onnxoptimizer ai-edge-litert flatbuffers tf-keras
+"$PYTHON_BIN" -m pip install -q -e "$SSCMA_DIR" --no-deps || true
+
+"$PYTHON_BIN" -m py_compile server/workers/train_sscma.py
+"$PYTHON_BIN" - <<PYVERIFY
+import os, sys
+sys.path.insert(0, os.environ["SSCMA_DIR"])
+import numpy as np
+import torch, cv2, PIL, onnx, onnx2tf, mmengine, sscma
+major_minor = tuple(int(x) for x in np.__version__.split(".")[:2])
+assert (1, 23) <= major_minor < (2, 3), f"Incompatible numpy {np.__version__}"
+print(f"  [OK] Python toolchain verified: torch={torch.__version__}, numpy={np.__version__}, cuda={torch.cuda.is_available()}")
+PYVERIFY
+vela --version
+
+# 6. Install cloudflared (auto-detect x86_64/arm64) for HTTPS WebSerial tunnel
+if [ "$SETUP_ONLY" -eq 1 ]; then
+  echo "================================================================"
+  echo " Setup & Verification COMPLETE (--setup-only). Ready to run:"
+  echo "   PORT=3000 NODE_ENV=production SSCMA_DIR=\"$SSCMA_DIR\" npm start"
+  echo "================================================================"
+  exit 0
+fi
+
+echo "[6/6] Ensuring cloudflared & starting Grove Vision Studio..."
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) CF_ARCH="amd64" ;;
+  aarch64|arm64) CF_ARCH="arm64" ;;
+  *)
+    echo "[ERROR] Unsupported CPU architecture for cloudflared: $ARCH" >&2
+    exit 1
+    ;;
+esac
+
+if ! command -v cloudflared >/dev/null 2>&1; then
+  retry_cmd run_root curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}" -o /usr/local/bin/cloudflared
+  run_root chmod +x /usr/local/bin/cloudflared
+fi
+
+# Clean up any leftover listener on port 3000
+if command -v fuser >/dev/null 2>&1; then
+  fuser -k 3000/tcp >/dev/null 2>&1 || true
+elif command -v lsof >/dev/null 2>&1; then
+  lsof -ti:3000 | xargs -r kill -9 >/dev/null 2>&1 || true
+fi
+sleep 1
+
+SERVER_LOG="$APP_DIR/.data/grove_vision_studio.log"
+PORT=3000 NODE_ENV=production SSCMA_DIR="$SSCMA_DIR" ARDUINO_CLI_PATH="$ARDUINO_CLI_PATH" \
+  npx tsx server.ts > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
+trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
 
-trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+echo "Waiting for server health check on http://127.0.0.1:3000/api/health..."
+READY=0
+for _ in $(seq 1 30); do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "[ERROR] Grove Vision Studio server crashed during startup! Last logs:" >&2
+    tail -n 40 "$SERVER_LOG" >&2 || true
+    exit 1
+  fi
+  if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 1
+done
 
+if [ "$READY" -ne 1 ]; then
+  echo "[ERROR] Server did not respond within 30s. Last logs:" >&2
+  tail -n 40 "$SERVER_LOG" >&2 || true
+  exit 1
+fi
+
+echo "Health: $(curl -s http://127.0.0.1:3000/api/health)"
 echo "Launching Cloudflare HTTPS tunnel for WebSerial support..."
-cloudflared tunnel --url http://localhost:3000
+cloudflared tunnel --url http://127.0.0.1:3000

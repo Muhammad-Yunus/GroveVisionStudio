@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { execFileSync, spawn } from 'child_process';
 import crypto from 'crypto';
@@ -100,7 +101,32 @@ function resolveSscmaPython(): string | null {
 }
 
 function isVelaAvailable(): boolean {
-  return commandExists('vela') || fs.existsSync('/opt/sscma-venv/bin/vela');
+  return (
+    commandExists('vela') ||
+    fs.existsSync('/opt/sscma-venv/bin/vela') ||
+    fs.existsSync('/usr/local/bin/vela') ||
+    fs.existsSync(path.join(os.homedir(), '.local', 'bin', 'vela'))
+  );
+}
+
+function resolveArduinoCli(): string | null {
+  const candidates = [
+    process.env.ARDUINO_CLI_PATH,
+    '/usr/local/bin/arduino-cli',
+    '/usr/bin/arduino-cli',
+    '/root/bin/arduino-cli',
+    path.join(os.homedir(), 'bin', 'arduino-cli'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  if (commandExists('arduino-cli')) {
+    return 'arduino-cli';
+  }
+  return null;
 }
 
 function getCapabilities(): EnvironmentCapabilities {
@@ -109,7 +135,7 @@ function getCapabilities(): EnvironmentCapabilities {
   return {
     postgresConnected: isPostgresConnected(),
     rustfsConfigured: isRustFsConfigured(),
-    arduinoCliAvailable: commandExists('arduino-cli'),
+    arduinoCliAvailable: resolveArduinoCli() !== null,
     colabGpuAvailable: gpu.available,
     gpuName: gpu.name,
     sscmaAvailable: fs.existsSync(path.join(sscmaDir, 'tools', 'train.py')),
@@ -472,14 +498,14 @@ async function startServer(): Promise<void> {
       const inoPath = path.join(sketchFolder, 'xiao_esp32s3_sscma_server.ino');
       fs.writeFileSync(inoPath, sourceIno, 'utf8');
 
-      const hasArduinoCli = commandExists('arduino-cli');
+      const arduinoCliBin = resolveArduinoCli();
       const logs: string[] = [];
       const pushLog = (line: string, level: 'info' | 'error' | 'success' = 'info') => {
         logs.push(line);
         broadcastSse(channel, 'log', { line, level });
       };
 
-      if (!hasArduinoCli) {
+      if (!arduinoCliBin) {
         pushLog('[arduino-cli] Checking toolchain on host...', 'info');
         pushLog(
           '[arduino-cli] arduino-cli is not installed in this preview container.',
@@ -490,7 +516,7 @@ async function startServer(): Promise<void> {
           'info',
         );
         pushLog(
-          '  arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3 --export-binaries',
+          '  arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:PartitionScheme=default_8MB --output-dir build_out',
           'info',
         );
         await updateFirmwareBuild(buildId, {
@@ -501,95 +527,175 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      pushLog('[arduino-cli] Compiling sketch for board esp32:esp32:XIAO_ESP32S3...');
-      const proc = spawn(
-        'arduino-cli',
-        [
-          'compile',
-          '--fqbn',
-          'esp32:esp32:XIAO_ESP32S3',
-          '--output-dir',
-          buildOutDir,
-          sketchFolder,
-        ],
-        { shell: false },
-      );
+      const runArduinoCompile = (fqbn: string): Promise<{ code: number | null; stderrText: string }> =>
+        new Promise((resolve) => {
+          pushLog(`[arduino-cli] Compiling sketch for board ${fqbn}...`);
+          const proc = spawn(
+            arduinoCliBin,
+            ['compile', '--fqbn', fqbn, '--output-dir', buildOutDir, sketchFolder],
+            { shell: false },
+          );
 
-      proc.stdout.on('data', (chunk: Buffer) => {
-        for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
-          pushLog(line, 'info');
-        }
-      });
-      proc.stderr.on('data', (chunk: Buffer) => {
-        for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
-          pushLog(line, 'error');
-        }
-      });
+          let outBuf = '';
+          let errBuf = '';
+          let fullErr = '';
+          let settled = false;
 
-      proc.on('close', async (code) => {
-        if (code !== 0) {
-          pushLog(`[arduino-cli] Compilation failed with exit code ${code}`, 'error');
-          await updateFirmwareBuild(buildId, {
-            status: 'failed',
-            compilerLog: logs.join('\n'),
+          const flushLines = (buf: string, level: 'info' | 'error'): string => {
+            const parts = buf.split(/\r?\n/);
+            const rest = parts.pop() ?? '';
+            for (const line of parts) {
+              if (line.trim()) pushLog(line, level);
+            }
+            return rest;
+          };
+
+          proc.stdout.on('data', (chunk: Buffer) => {
+            outBuf = flushLines(outBuf + chunk.toString('utf8'), 'info');
           });
-          broadcastSse(channel, 'done', { status: 'failed', buildId });
-          return;
-        }
+          proc.stderr.on('data', (chunk: Buffer) => {
+            const str = chunk.toString('utf8');
+            fullErr += str;
+            errBuf = flushLines(errBuf + str, 'error');
+          });
 
-        const bootFile = path.join(buildOutDir, 'xiao_esp32s3_sscma_server.ino.bootloader.bin');
-        const partFile = path.join(buildOutDir, 'xiao_esp32s3_sscma_server.ino.partitions.bin');
-        const appFile = path.join(buildOutDir, 'xiao_esp32s3_sscma_server.ino.bin');
+          proc.on('error', (spawnErr) => {
+            if (settled) return;
+            settled = true;
+            pushLog(`[arduino-cli] Failed to spawn ${arduinoCliBin}: ${spawnErr.message}`, 'error');
+            resolve({ code: -1, stderrText: spawnErr.message });
+          });
 
-        let bootKey: string | null = null;
-        let partKey: string | null = null;
-        let appKey: string | null = null;
-        let appSize = 0;
+          proc.on('close', (code) => {
+            if (settled) return;
+            settled = true;
+            if (outBuf.trim()) pushLog(outBuf.trim(), 'info');
+            if (errBuf.trim()) pushLog(errBuf.trim(), 'error');
+            resolve({ code, stderrText: fullErr });
+          });
+        });
 
-        if (fs.existsSync(bootFile)) {
-          bootKey = await putObject(
-            `firmware/${buildId}/bootloader.bin`,
-            fs.readFileSync(bootFile),
-            'application/octet-stream',
+      let compileRes = await runArduinoCompile('esp32:esp32:XIAO_ESP32S3:PartitionScheme=default_8MB');
+      if (
+        compileRes.code !== 0 &&
+        /unknown option|partitionscheme|invalid fqbn|menu option/i.test(compileRes.stderrText)
+      ) {
+        pushLog('[arduino-cli] Retrying with default FQBN esp32:esp32:XIAO_ESP32S3...', 'info');
+        compileRes = await runArduinoCompile('esp32:esp32:XIAO_ESP32S3');
+      }
+
+      if (compileRes.code !== 0) {
+        pushLog(`[arduino-cli] Compilation failed with exit code ${compileRes.code ?? 'unknown'}`, 'error');
+        if (/platform.*not found|core.*not found|unknown fqbn/i.test(compileRes.stderrText)) {
+          pushLog(
+            '[arduino-cli] Hint: install ESP32 core with: arduino-cli core install esp32:esp32',
+            'info',
           );
         }
-        if (fs.existsSync(partFile)) {
-          partKey = await putObject(
-            `firmware/${buildId}/partitions.bin`,
-            fs.readFileSync(partFile),
-            'application/octet-stream',
+        if (/Seeed_Arduino_SSCMA\.h: No such file/i.test(compileRes.stderrText)) {
+          pushLog(
+            '[arduino-cli] Hint: install library with: arduino-cli lib install "ArduinoJson" && arduino-cli lib install "Seeed Arduino SSCMA"',
+            'info',
           );
         }
-        if (fs.existsSync(appFile)) {
-          const buf = fs.readFileSync(appFile);
-          appSize = buf.byteLength;
-          appKey = await putObject(
-            `firmware/${buildId}/sketch.ino.bin`,
-            buf,
-            'application/octet-stream',
-          );
-        }
-
-        pushLog(
-          `[arduino-cli] Build successful! sketch.ino.bin (${appSize} bytes) stored in RustFS.`,
-          'success',
-        );
         await updateFirmwareBuild(buildId, {
-          status: 'succeeded',
-          rustfsBootloaderKey: bootKey,
-          rustfsPartitionsKey: partKey,
-          rustfsAppBinKey: appKey,
-          flashSizeBytes: appSize,
+          status: 'failed',
           compilerLog: logs.join('\n'),
         });
-        broadcastSse(channel, 'done', {
-          status: 'succeeded',
-          buildId,
-          bootloaderKey: bootKey,
-          partitionsKey: partKey,
-          appBinKey: appKey,
-          flashSizeBytes: appSize,
+        broadcastSse(channel, 'done', { status: 'failed', buildId });
+        return;
+      }
+
+      const outFiles = fs.existsSync(buildOutDir) ? fs.readdirSync(buildOutDir) : [];
+      const pickOutFile = (preferredName: string, matchFn: (name: string) => boolean): string | null => {
+        const preferredPath = path.join(buildOutDir, preferredName);
+        if (fs.existsSync(preferredPath)) return preferredPath;
+        const found = outFiles.find(matchFn);
+        return found ? path.join(buildOutDir, found) : null;
+      };
+
+      const bootFile = pickOutFile('xiao_esp32s3_sscma_server.ino.bootloader.bin', (n) =>
+        n.endsWith('.bootloader.bin'),
+      );
+      const partFile = pickOutFile('xiao_esp32s3_sscma_server.ino.partitions.bin', (n) =>
+        n.endsWith('.partitions.bin'),
+      );
+      const appFile = pickOutFile(
+        'xiao_esp32s3_sscma_server.ino.bin',
+        (n) =>
+          n.endsWith('.bin') &&
+          !n.endsWith('.bootloader.bin') &&
+          !n.endsWith('.partitions.bin') &&
+          !n.endsWith('.merged.bin'),
+      );
+
+      if (!appFile) {
+        pushLog(
+          '[arduino-cli] Compilation exited 0, but no compiled .ino.bin firmware artifact was generated.',
+          'error',
+        );
+        await updateFirmwareBuild(buildId, {
+          status: 'failed',
+          compilerLog: logs.join('\n'),
         });
+        broadcastSse(channel, 'done', { status: 'failed', buildId });
+        return;
+      }
+
+      const appBuf = fs.readFileSync(appFile);
+      if (appBuf.byteLength === 0) {
+        pushLog('[arduino-cli] Compiled sketch.ino.bin artifact is empty (0 bytes).', 'error');
+        await updateFirmwareBuild(buildId, {
+          status: 'failed',
+          compilerLog: logs.join('\n'),
+        });
+        broadcastSse(channel, 'done', { status: 'failed', buildId });
+        return;
+      }
+
+      let bootKey: string | null = null;
+      let partKey: string | null = null;
+      const appSize = appBuf.byteLength;
+
+      if (bootFile) {
+        bootKey = await putObject(
+          `firmware/${buildId}/bootloader.bin`,
+          fs.readFileSync(bootFile),
+          'application/octet-stream',
+        );
+      }
+      if (partFile) {
+        partKey = await putObject(
+          `firmware/${buildId}/partitions.bin`,
+          fs.readFileSync(partFile),
+          'application/octet-stream',
+        );
+      }
+      const appKey = await putObject(
+        `firmware/${buildId}/sketch.ino.bin`,
+        appBuf,
+        'application/octet-stream',
+      );
+
+      pushLog(
+        `[arduino-cli] Build successful! sketch.ino.bin (${appSize} bytes) stored for WebSerial esptool-js flash.`,
+        'success',
+      );
+      await updateFirmwareBuild(buildId, {
+        status: 'succeeded',
+        rustfsBootloaderKey: bootKey,
+        rustfsPartitionsKey: partKey,
+        rustfsAppBinKey: appKey,
+        flashSizeBytes: appSize,
+        compilerLog: logs.join('\n'),
+      });
+      broadcastSse(channel, 'done', {
+        status: 'succeeded',
+        buildId,
+        bootloaderKey: bootKey,
+        partitionsKey: partKey,
+        appBinKey: appKey,
+        flashSizeBytes: appSize,
       });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -1022,9 +1128,22 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const indexHtml = path.join(distDir, 'index.html');
+    if (!fs.existsSync(indexHtml)) {
+      console.warn(
+        '[Grove Vision Studio] WARNING: dist/index.html is missing. Run "npm run build" before starting in production mode.',
+      );
+    }
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (!fs.existsSync(indexHtml)) {
+        res
+          .status(503)
+          .type('text/plain')
+          .send('Grove Vision Studio frontend build (dist/index.html) not found. Run "npm run build" first.');
+        return;
+      }
+      res.sendFile(indexHtml);
     });
   }
 
