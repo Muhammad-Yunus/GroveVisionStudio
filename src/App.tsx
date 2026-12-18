@@ -108,6 +108,9 @@ export default function App() {
 
   // Firmware Build & Flash
   const [isCompiling, setIsCompiling] = useState(false);
+  const [isFlashingXiao, setIsFlashingXiao] = useState(false);
+  const isFlashingXiaoRef = useRef(false);
+  const isFlashingGroveRef = useRef(false);
   const [latestBuild, setLatestBuild] = useState<FirmwareBuildRecord | null>(null);
   const [xmodemProgress, setXmodemProgress] = useState({
     active: false,
@@ -438,17 +441,30 @@ export default function App() {
     if (!sscmaRef.current?.isConnected()) return;
     if (thresholdTimerRef.current) window.clearTimeout(thresholdTimerRef.current);
     thresholdTimerRef.current = window.setTimeout(() => {
-      void sscmaRef.current?.setScoreThreshold(score);
+      void sscmaRef.current?.setScoreThreshold(score).catch((err: Error) => {
+        appendLog('serial', `Failed to set AT+TSCORE: ${err.message}`, 'warn');
+      });
     }, 150);
-  }, []);
+  }, [appendLog]);
 
   const iouTimerRef = useRef<number | null>(null);
   const handleSetIouThreshold = useCallback((iou: number) => {
     if (!sscmaRef.current?.isConnected()) return;
     if (iouTimerRef.current) window.clearTimeout(iouTimerRef.current);
     iouTimerRef.current = window.setTimeout(() => {
-      void sscmaRef.current?.setIouThreshold(iou);
+      void sscmaRef.current?.setIouThreshold(iou).catch((err: Error) => {
+        appendLog('serial', `Failed to set AT+TIOU: ${err.message}`, 'warn');
+      });
     }, 150);
+  }, [appendLog]);
+
+  useEffect(() => {
+    return () => {
+      if (thresholdTimerRef.current) window.clearTimeout(thresholdTimerRef.current);
+      if (iouTimerRef.current) window.clearTimeout(iouTimerRef.current);
+      void sscmaRef.current?.disconnect();
+      void espMonitorRef.current?.disconnect();
+    };
   }, []);
 
   const handleGrabUsbFrame = async (classIdx = 0) => {
@@ -575,10 +591,16 @@ export default function App() {
     partitionsKey?: string | null;
     appBinKey?: string | null;
   }) => {
+    if (isFlashingXiaoRef.current) {
+      appendLog('build', 'XIAO ESP32S3 flash is already in progress.', 'warn');
+      return;
+    }
     if (!keys.appBinKey) {
       appendLog('build', 'No compiled sketch.ino.bin artifact available to flash.', 'warn');
       return;
     }
+    isFlashingXiaoRef.current = true;
+    setIsFlashingXiao(true);
     try {
       const fetchBin = async (key: string) => {
         const r = await fetch(`/api/storage/object?key=${encodeURIComponent(key)}`);
@@ -619,9 +641,12 @@ export default function App() {
           }
         },
       });
-      appendLog('build', 'XIAO ESP32S3 firmware flashed successfully!', 'success');
+      appendLog('build', 'XIAO ESP32S3 firmware flashed & verified successfully!', 'success');
     } catch (err) {
       appendLog('build', `Flash error: ${(err as Error).message}`, 'error');
+    } finally {
+      isFlashingXiaoRef.current = false;
+      setIsFlashingXiao(false);
     }
   };
 
@@ -729,18 +754,24 @@ export default function App() {
     }
   };
 
-  // Flash Vela .tflite via WebSerial XMODEM-1K
+  // Flash Vela .tflite/.img via WebSerial XMODEM-1K
   const handleFlashVelaModel = async (opts: { modelKey?: string; localFile?: File }) => {
+    if (isFlashingGroveRef.current) {
+      appendLog('serial', 'Grove Vision V2 XMODEM transfer is already active.', 'warn');
+      return;
+    }
     if (!groveConnected || !sscmaRef.current) {
       appendLog(
         'serial',
-        'Connect Grove Vision AI Module V2 via WebSerial before flashing a .tflite model.',
+        'Connect Grove Vision AI Module V2 via WebSerial before flashing a firmware/model.',
         'warn',
       );
       setConsoleTab('serial');
       return;
     }
 
+    isFlashingGroveRef.current = true;
+    setIsInvoking(false);
     try {
       let bytes: Uint8Array;
       let label = 'model_int8_vela.tflite';
@@ -749,7 +780,7 @@ export default function App() {
         label = opts.localFile.name;
       } else if (opts.modelKey) {
         const r = await fetch(`/api/storage/object?key=${encodeURIComponent(opts.modelKey)}`);
-        if (!r.ok) throw new Error('Failed to download Vela .tflite from RustFS');
+        if (!r.ok) throw new Error('Failed to download Vela artifact from RustFS');
         bytes = new Uint8Array(await r.arrayBuffer());
       } else {
         return;
@@ -774,12 +805,18 @@ export default function App() {
         });
         appendLog('serial', `Successfully flashed ${label} to Grove Vision AI V2!`, 'success');
       } finally {
-        sscmaRef.current.resumeReaderAfterFlash();
+        if (sscmaRef.current.isStreamAlive()) {
+          sscmaRef.current.resumeReaderAfterFlash();
+        } else {
+          await sscmaRef.current.disconnect();
+        }
         setTimeout(() => setXmodemProgress({ active: false, percent: 0, label: '' }), 1500);
       }
     } catch (err) {
       setXmodemProgress({ active: false, percent: 0, label: '' });
       appendLog('serial', `XMODEM flash error: ${(err as Error).message}`, 'error');
+    } finally {
+      isFlashingGroveRef.current = false;
     }
   };
 
@@ -974,12 +1011,12 @@ export default function App() {
 
           <button
             type="button"
-            disabled={isCompiling}
+            disabled={isCompiling || isFlashingXiao}
             onClick={() => void handleDeployAndFlash()}
             className="flex items-center gap-1.5 px-3 py-1 rounded bg-white hover:bg-[#EFF6FC] active:bg-[#DEECF9] text-[#005A9E] text-[12px] font-semibold disabled:opacity-60 whitespace-nowrap shadow-xs"
           >
             <Rocket className="w-3.5 h-3.5" />
-            <span>{isCompiling ? 'Compiling...' : 'Deploy & Flash'}</span>
+            <span>{isCompiling ? 'Compiling...' : isFlashingXiao ? 'Flashing...' : 'Deploy & Flash'}</span>
           </button>
 
           <button

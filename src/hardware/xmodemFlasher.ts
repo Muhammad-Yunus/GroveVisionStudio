@@ -1,4 +1,5 @@
 import type { SerialPortLike } from './sscmaSerial';
+import { isPortLostError, sleepMs } from './sscmaSerial';
 
 const SOH = 0x01;
 const STX = 0x02;
@@ -24,57 +25,134 @@ export function crc16Ccitt(data: Uint8Array): number {
   return crc;
 }
 
+class XmodemTimeoutError extends Error {
+  constructor(message = 'Timed out waiting for Grove Vision V2 XMODEM response') {
+    super(message);
+    this.name = 'XmodemTimeoutError';
+  }
+}
+
 class BufferedByteReader {
   private queue: number[] = [];
   private reader: ReadableStreamDefaultReader<Uint8Array>;
   private closed = false;
+  private streamError: Error | null = null;
+  private abortedReason: string | null = null;
+  private notifyWaiter: (() => void) | null = null;
+  private pumpDone: Promise<void>;
 
   constructor(stream: ReadableStream<Uint8Array>) {
     this.reader = stream.getReader();
+    this.pumpDone = this.pump();
+  }
+
+  private wakeWaiter(): void {
+    const fn = this.notifyWaiter;
+    this.notifyWaiter = null;
+    fn?.();
+  }
+
+  private async pump(): Promise<void> {
+    try {
+      while (!this.closed && !this.abortedReason) {
+        const { value, done } = await this.reader.read();
+        if (done) {
+          this.closed = true;
+          break;
+        }
+        if (value && value.length > 0) {
+          for (let i = 0; i < value.length; i++) {
+            this.queue.push(value[i]);
+          }
+          this.wakeWaiter();
+        }
+      }
+    } catch (err) {
+      if (!this.abortedReason) {
+        this.streamError = err instanceof Error ? err : new Error(String(err));
+      }
+      this.closed = true;
+    } finally {
+      this.wakeWaiter();
+    }
+  }
+
+  public markAborted(reason: string): void {
+    this.abortedReason = reason;
+    this.closed = true;
+    this.wakeWaiter();
+    void this.reader.cancel().catch(() => {});
+  }
+
+  public clearQueue(): number {
+    const discarded = this.queue.length;
+    this.queue.length = 0;
+    return discarded;
+  }
+
+  public async drainPending(settleMs = 40): Promise<number> {
+    await sleepMs(settleMs);
+    return this.clearQueue();
   }
 
   public async readByte(timeoutMs: number): Promise<number> {
+    if (this.abortedReason) {
+      throw new Error(this.abortedReason);
+    }
     if (this.queue.length > 0) {
       return this.queue.shift()!;
     }
+    if (this.streamError) {
+      throw this.streamError;
+    }
     if (this.closed) {
-      throw new Error('Serial stream closed');
+      throw new Error('Serial stream closed unexpectedly');
     }
 
     const deadline = Date.now() + timeoutMs;
     while (this.queue.length === 0) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw new Error('Timed out waiting for Grove Vision V2 XMODEM response');
+      if (this.abortedReason) {
+        throw new Error(this.abortedReason);
       }
-      const result = await Promise.race([
-        this.reader.read(),
-        new Promise<{ timeout: true }>((resolve) =>
-          setTimeout(() => resolve({ timeout: true }), remaining),
-        ),
-      ]);
-      if ('timeout' in result) {
-        throw new Error('Timed out waiting for Grove Vision V2 XMODEM response');
+      if (this.streamError) {
+        throw this.streamError;
       }
-      if (result.done) {
-        this.closed = true;
+      if (this.closed) {
         throw new Error('Serial stream closed unexpectedly');
       }
-      if (result.value) {
-        for (let i = 0; i < result.value.length; i++) {
-          this.queue.push(result.value[i]);
-        }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new XmodemTimeoutError();
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          if (this.notifyWaiter === onWake) {
+            this.notifyWaiter = null;
+          }
+          resolve();
+        }, remaining);
+        const onWake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        this.notifyWaiter = onWake;
+      });
+      if (this.queue.length === 0 && Date.now() >= deadline && !this.abortedReason && !this.closed) {
+        throw new XmodemTimeoutError();
       }
     }
     return this.queue.shift()!;
   }
 
   public async release(): Promise<void> {
+    this.closed = true;
+    this.wakeWaiter();
     try {
       await this.reader.cancel();
     } catch {
       // ignore
     }
+    await Promise.race([this.pumpDone.catch(() => {}), sleepMs(200)]);
     try {
       this.reader.releaseLock();
     } catch {
@@ -94,16 +172,52 @@ export function isRawTfliteFlatbuffer(bytes: Uint8Array): boolean {
   );
 }
 
-export async function flashTfliteViaXmodem(params: {
+export function matchesHimaxBootloaderPrompt(text: string): boolean {
+  const lower = text.toLowerCase();
+  if (
+    lower.includes('send data using the xmodem') ||
+    lower.includes('xmodem protocol') ||
+    lower.includes('enter your choice') ||
+    lower.includes('please select')
+  ) {
+    return true;
+  }
+  return /(?:^|[\r\n])\s*1\.\s+\S/i.test(text);
+}
+
+export interface XmodemFlashOptions {
   port: SerialPortLike;
   tfliteBytes: Uint8Array;
   fileName?: string;
   onProgress: (percent: number, sentPackets: number, totalPackets: number) => void;
   onLog: (msg: string) => void;
-}): Promise<void> {
-  const { port, tfliteBytes, fileName = 'firmware.img', onProgress, onLog } = params;
+  handshakeTimeoutMs?: number;
+  packetTimeoutMs?: number;
+  maxRetries?: number;
+  abortSignal?: AbortSignal;
+}
+
+export async function flashTfliteViaXmodem(params: XmodemFlashOptions): Promise<void> {
+  const {
+    port,
+    tfliteBytes,
+    fileName = 'firmware.img',
+    onProgress,
+    onLog,
+    handshakeTimeoutMs = 35000,
+    packetTimeoutMs = 6000,
+    maxRetries = 10,
+    abortSignal,
+  } = params;
+
   if (!port.readable || !port.writable) {
     throw new Error('Serial port is not open with readable/writable streams');
+  }
+  if (port.readable.locked || port.writable.locked) {
+    throw new Error('Serial port stream is still locked by another reader/writer');
+  }
+  if (tfliteBytes.byteLength === 0) {
+    throw new Error(`Cannot flash "${fileName}": payload is empty (0 bytes)`);
   }
 
   if (isRawTfliteFlatbuffer(tfliteBytes)) {
@@ -116,44 +230,90 @@ export async function flashTfliteViaXmodem(params: {
   const byteReader = new BufferedByteReader(port.readable);
   const encoder = new TextEncoder();
 
+  let disconnected = false;
+  const handleUsbLost = () => {
+    disconnected = true;
+    byteReader.markAborted('USB cable disconnected from Grove Vision AI V2 during XMODEM transfer');
+  };
+  const handleAbortSignal = () => {
+    byteReader.markAborted('XMODEM transfer aborted');
+  };
+
+  port.addEventListener?.('disconnect', handleUsbLost);
+  abortSignal?.addEventListener('abort', handleAbortSignal);
+
+  let inXmodemDataPhase = false;
+  let cancelledByRemote = false;
+
   try {
+    await byteReader.drainPending(30);
     onLog('[WE2 XMODEM] Halting active inference with AT+BREAK...');
     await writer.write(encoder.encode('AT+BREAK\r'));
-    await new Promise((r) => setTimeout(r, 150));
+    await sleepMs(100);
 
     onLog(
       '[WE2 XMODEM] Waiting for Himax WiseEye2 bootloader menu. Press the physical RST button on Grove Vision AI Module V2...',
     );
 
-    // Wait for Himax WE2 ROM bootloader prompt before sending '1', then wait for 'C' (0x43).
+    // Wait via wall-clock deadline (NOT byte count, because WE2 bootloader prints ~250+ banner bytes before 'C')
+    const handshakeDeadline = Date.now() + handshakeTimeoutMs;
+    const reminderAt = Date.now() + Math.floor(handshakeTimeoutMs * 0.45);
+    let loggedReminder = false;
     let readyByte = 0;
     let bootTextBuf = '';
     let sentMenuOption = false;
+    let strayCWithoutMenuCount = 0;
+    let lastStrayCTime = 0;
 
-    for (let attempt = 0; attempt < 60; attempt++) {
+    while (Date.now() < handshakeDeadline) {
+      if (disconnected || abortSignal?.aborted) {
+        throw new Error('XMODEM transfer aborted due to serial disconnection');
+      }
+      if (!loggedReminder && !sentMenuOption && Date.now() >= reminderAt) {
+        loggedReminder = true;
+        onLog('[WE2 XMODEM] Still waiting for bootloader prompt — press RST on Grove Vision AI V2 now.');
+      }
+
+      const remaining = Math.min(500, Math.max(50, handshakeDeadline - Date.now()));
       try {
-        const b = await byteReader.readByte(500);
-        if (b === CRC_READY && sentMenuOption) {
-          readyByte = CRC_READY;
-          break;
-        }
-        if (b >= 32 && b < 127) {
-          bootTextBuf = (bootTextBuf + String.fromCharCode(b)).slice(-256);
-          if (
-            !sentMenuOption &&
-            (bootTextBuf.includes('Send data using the xmodem') ||
-              bootTextBuf.includes('Please select') ||
-              bootTextBuf.includes('Enter your choice') ||
-              bootTextBuf.includes('1.'))
-          ) {
-            onLog('[WE2 XMODEM] Bootloader menu detected — selecting option 1 (XMODEM)...');
-            await writer.write(encoder.encode('1'));
-            sentMenuOption = true;
-            bootTextBuf = '';
+        const b = await byteReader.readByte(remaining);
+
+        if (b === CRC_READY) {
+          if (sentMenuOption) {
+            readyByte = CRC_READY;
+            break;
+          }
+          // Fallback: if WE2 is already polling 'C' (0x43) every ~0.5-3s before prompt text was seen,
+          // two standalone 'C' polls with clean spacing confirm XMODEM-CRC receive mode.
+          const now = Date.now();
+          if (strayCWithoutMenuCount === 0 || now - lastStrayCTime >= 350) {
+            strayCWithoutMenuCount++;
+            lastStrayCTime = now;
+            if (strayCWithoutMenuCount >= 2 && !bootTextBuf.includes('{')) {
+              sentMenuOption = true;
+              readyByte = CRC_READY;
+              break;
+            }
           }
         }
-      } catch {
-        // Timeout on 500ms read slice -> keep polling until 30s total
+
+        if (b >= 32 && b < 127) {
+          bootTextBuf = (bootTextBuf + String.fromCharCode(b)).slice(-384);
+        } else if (b === 10 || b === 13) {
+          bootTextBuf = (bootTextBuf + String.fromCharCode(b)).slice(-384);
+        }
+
+        if (!sentMenuOption && matchesHimaxBootloaderPrompt(bootTextBuf)) {
+          onLog('[WE2 XMODEM] Bootloader menu detected — selecting option 1 (XMODEM)...');
+          await writer.write(encoder.encode('1'));
+          sentMenuOption = true;
+          bootTextBuf = '';
+        }
+      } catch (err) {
+        if (err instanceof XmodemTimeoutError) {
+          continue;
+        }
+        throw err;
       }
     }
 
@@ -163,13 +323,38 @@ export async function flashTfliteViaXmodem(params: {
       );
     }
 
+    inXmodemDataPhase = true;
+    // Drain any buffered extra 'C' right before transmitting packet #1
+    await byteReader.drainPending(40);
+
     const packetSize = 1024;
     const totalPackets = Math.ceil(tfliteBytes.byteLength / packetSize);
     onLog(
       `[XMODEM-1K] Bootloader ready ('C')! Flashing ${tfliteBytes.byteLength} bytes across ${totalPackets} packets...`,
     );
 
+    const readPacketAck = async (allowTrailingC: boolean): Promise<number> => {
+      const ackDeadline = Date.now() + packetTimeoutMs;
+      let skippedC = 0;
+      while (Date.now() < ackDeadline) {
+        const left = Math.max(50, ackDeadline - Date.now());
+        const b = await byteReader.readByte(left);
+        if (b === ACK || b === NAK || b === CAN) {
+          return b;
+        }
+        if (b === CRC_READY && allowTrailingC && skippedC < 4) {
+          skippedC++;
+          continue;
+        }
+      }
+      throw new XmodemTimeoutError();
+    };
+
     for (let idx = 0; idx < totalPackets; idx++) {
+      if (disconnected || abortSignal?.aborted) {
+        throw new Error('Grove Vision AI V2 disconnected mid-flash');
+      }
+
       const seq = (idx + 1) & 0xff;
       const invSeq = (~seq) & 0xff;
       const start = idx * packetSize;
@@ -191,42 +376,90 @@ export async function flashTfliteViaXmodem(params: {
       frame[3 + blockLen + 1] = crc & 0xff;
 
       let acked = false;
-      for (let retry = 0; retry < 10; retry++) {
+      for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        if (disconnected || abortSignal?.aborted) {
+          throw new Error('Grove Vision AI V2 disconnected mid-flash');
+        }
         await writer.write(frame);
-        const resp = await byteReader.readByte(5000);
-        if (resp === ACK) {
-          acked = true;
-          break;
-        }
-        if (resp === CAN) {
-          throw new Error('Transfer cancelled by Grove Vision AI V2 (CAN)');
-        }
-        if (resp === NAK) {
-          onLog(`[XMODEM-1K] NAK on packet ${idx + 1}, retrying (${retry + 1}/10)...`);
+        try {
+          const resp = await readPacketAck(idx === 0 && attempt === 1);
+          if (resp === ACK) {
+            acked = true;
+            break;
+          }
+          if (resp === CAN) {
+            cancelledByRemote = true;
+            throw new Error('Transfer cancelled by Grove Vision AI V2 (CAN)');
+          }
+          if (resp === NAK) {
+            onLog(`[XMODEM-1K] NAK on packet ${idx + 1}/${totalPackets}, retrying (${attempt}/${maxRetries})...`);
+            await byteReader.drainPending(20);
+          }
+        } catch (err) {
+          if (err instanceof XmodemTimeoutError) {
+            onLog(`[XMODEM-1K] Timeout waiting for ACK on packet ${idx + 1}/${totalPackets}, retrying (${attempt}/${maxRetries})...`);
+            await byteReader.drainPending(20);
+            continue;
+          }
+          throw err;
         }
       }
+
       if (!acked) {
-        throw new Error(`Failed to ACK packet ${idx + 1} after 10 retries`);
+        throw new Error(`Failed to ACK packet ${idx + 1}/${totalPackets} after ${maxRetries} retries`);
       }
 
       onProgress(Math.round(((idx + 1) / totalPackets) * 100), idx + 1, totalPackets);
     }
 
-    // Send EOT and wait for ACK
-    await writer.write(new Uint8Array([EOT]));
-    const eotResp = await byteReader.readByte(5000);
-    if (eotResp !== ACK) {
+    // Send EOT up to 3 times (handles standard NAK-then-ACK or direct ACK)
+    let eotAcked = false;
+    for (let eotAttempt = 1; eotAttempt <= 3; eotAttempt++) {
       await writer.write(new Uint8Array([EOT]));
-      await byteReader.readByte(5000);
+      try {
+        const eotResp = await byteReader.readByte(packetTimeoutMs);
+        if (eotResp === ACK) {
+          eotAcked = true;
+          break;
+        }
+        if (eotResp === CAN) {
+          cancelledByRemote = true;
+          throw new Error('Transfer cancelled during EOT by Grove Vision AI V2 (CAN)');
+        }
+      } catch (err) {
+        if (err instanceof XmodemTimeoutError && eotAttempt < 3) {
+          continue;
+        }
+        if (!(err instanceof XmodemTimeoutError)) throw err;
+      }
     }
 
-    // Confirm reboot prompt if WE2 asks to boot
+    if (!eotAcked) {
+      throw new Error('Grove Vision AI V2 did not ACK end-of-transmission (EOT)');
+    }
+
+    inXmodemDataPhase = false;
+
+    // Decline WE2 optional second-image reboot prompt if asked
+    await sleepMs(50);
     await writer.write(encoder.encode('n\r\n')).catch(() => {});
     onLog(
       '[XMODEM-1K] Transfer complete! Press RST on Grove Vision AI V2 to boot the newly flashed model.',
     );
+  } catch (err) {
+    // Best-effort abort so bootloader receiver exits cleanly instead of hanging on partial block
+    if (inXmodemDataPhase && !cancelledByRemote && !disconnected && !isPortLostError(err)) {
+      await writer.write(new Uint8Array([CAN, CAN, CAN])).catch(() => {});
+    }
+    throw err;
   } finally {
+    port.removeEventListener?.('disconnect', handleUsbLost);
+    abortSignal?.removeEventListener('abort', handleAbortSignal);
     await byteReader.release();
-    writer.releaseLock();
+    try {
+      writer.releaseLock();
+    } catch {
+      // ignore
+    }
   }
 }
