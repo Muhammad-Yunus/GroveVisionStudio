@@ -20,15 +20,14 @@ arduino-cli core update-index
 arduino-cli core install esp32:esp32
 arduino-cli lib install "Seeed_Arduino_SSCMA"
 
-# 3. Clone Seeed-Studio/ModelAssistant & install Arm Ethos-U Vela
+# 3. Clone Seeed-Studio/ModelAssistant & install Arm Ethos-U Vela + ONNX2TF
 SSCMA_DIR="${SSCMA_DIR:-/content/ModelAssistant}"
 if [ ! -d "$SSCMA_DIR" ]; then
   git clone --depth 1 https://github.com/Seeed-Studio/ModelAssistant.git "$SSCMA_DIR"
 fi
-pip install -q -U openmim ethos-u-vela pillow
-mim install -q "mmengine>=0.7.0" "mmcv>=2.0.0" "mmdet>=3.0.0"
+pip install -q -r "$SSCMA_DIR/requirements.txt"
+pip install -q six "onnx2tf>=2.5.0,<=2.6.8" onnx-graphsurgeon sng4onnx sne4onnx onnxoptimizer ai-edge-litert flatbuffers
 pip install -q -e "$SSCMA_DIR" --no-deps || true
-pip install -q -r "$SSCMA_DIR/requirements/mminstall.txt" || pip install -q -r "$SSCMA_DIR/requirements.txt" || true
 
 # 4. Install Cloudflared for HTTPS tunnel (required for browser WebSerial API)
 if ! command -v cloudflared >/dev/null 2>&1; then

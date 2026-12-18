@@ -87,6 +87,22 @@ function detectGpu(): { available: boolean; name: string | null } {
   }
 }
 
+function resolveSscmaPython(): string | null {
+  if (process.env.SSCMA_PYTHON && fs.existsSync(process.env.SSCMA_PYTHON)) {
+    return process.env.SSCMA_PYTHON;
+  }
+  const venvPy = '/opt/sscma-venv/bin/python';
+  if (fs.existsSync(venvPy)) {
+    return venvPy;
+  }
+  if (commandExists('python3')) return 'python3';
+  return null;
+}
+
+function isVelaAvailable(): boolean {
+  return commandExists('vela') || fs.existsSync('/opt/sscma-venv/bin/vela');
+}
+
 function getCapabilities(): EnvironmentCapabilities {
   const sscmaDir = process.env.SSCMA_DIR || '/content/ModelAssistant';
   const gpu = detectGpu();
@@ -97,7 +113,7 @@ function getCapabilities(): EnvironmentCapabilities {
     colabGpuAvailable: gpu.available,
     gpuName: gpu.name,
     sscmaAvailable: fs.existsSync(path.join(sscmaDir, 'tools', 'train.py')),
-    velaAvailable: commandExists('vela'),
+    velaAvailable: isVelaAvailable(),
     geminiConfigured: isGeminiConfigured(),
   };
 }
@@ -272,6 +288,12 @@ async function startServer(): Promise<void> {
     try {
       const datasetId = assertSafeId(req.params.datasetId, 'dataset id');
       const projectId = assertSafeId(String(req.body.projectId || ''), 'project id');
+      const datasets = await listDatasetsByProject(projectId);
+      if (!datasets.some((d) => d.id === datasetId)) {
+        res.status(404).json({ error: `Dataset '${datasetId}' not found in project '${projectId}'` });
+        return;
+      }
+
       const split = req.body.split === 'val' ? 'val' : 'train';
       const width = Number(req.body.width || 240);
       const height = Number(req.body.height || 240);
@@ -282,10 +304,12 @@ async function startServer(): Promise<void> {
 
       if (req.file) {
         buffer = req.file.buffer;
-        contentType = req.file.mimetype;
+        contentType = req.file.mimetype || 'image/jpeg';
         filename = req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
       } else if (typeof req.body.base64Image === 'string') {
-        const cleanB64 = req.body.base64Image.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').trim();
+        const cleanB64 = req.body.base64Image
+          .replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '')
+          .replace(/\s+/g, '');
         buffer = Buffer.from(cleanB64, 'base64');
       } else {
         res.status(400).json({ error: 'No image file or base64Image provided' });
@@ -299,10 +323,15 @@ async function startServer(): Promise<void> {
 
       let annotations: YoloBox[] = [];
       if (req.body.yoloAnnotations) {
-        annotations =
+        const parsed =
           typeof req.body.yoloAnnotations === 'string'
             ? (JSON.parse(req.body.yoloAnnotations) as YoloBox[])
             : (req.body.yoloAnnotations as YoloBox[]);
+        if (!Array.isArray(parsed)) {
+          res.status(400).json({ error: 'yoloAnnotations must be an array' });
+          return;
+        }
+        annotations = parsed;
       }
 
       const sampleId = `smp_${crypto.randomBytes(6).toString('hex')}`;
@@ -340,8 +369,31 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'yoloAnnotations array is required' });
         return;
       }
-      await updateSampleAnnotations(sampleId, yoloAnnotations, split);
-      res.json({ ok: true });
+      const sanitized: YoloBox[] = yoloAnnotations.map((box, idx) => {
+        const x = Number(box.x);
+        const y = Number(box.y);
+        const w = Number(box.w);
+        const h = Number(box.h);
+        const classId = Math.max(0, Math.floor(Number(box.classId ?? 0)));
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) {
+          throw new Error(`Invalid bounding box coordinates at index ${idx}`);
+        }
+        return {
+          id: String(box.id || `box_${Date.now()}_${idx}`),
+          classId,
+          className: String(box.className || `Class ${classId}`).slice(0, 64),
+          x: Math.max(0, Math.min(1, x)),
+          y: Math.max(0, Math.min(1, y)),
+          w: Math.max(0.001, Math.min(1, w)),
+          h: Math.max(0.001, Math.min(1, h)),
+        };
+      });
+      const updated = await updateSampleAnnotations(sampleId, sanitized, split);
+      if (!updated) {
+        res.status(404).json({ error: `Sample '${sampleId}' not found` });
+        return;
+      }
+      res.json({ ok: true, count: sanitized.length });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -639,12 +691,12 @@ async function startServer(): Promise<void> {
 
       const sscmaDir = process.env.SSCMA_DIR || '/content/ModelAssistant';
       const hasSscma = fs.existsSync(path.join(sscmaDir, 'tools', 'train.py'));
-      const hasVela = commandExists('vela');
-      const hasPython = commandExists('python3');
+      const hasVela = isVelaAvailable();
+      const pythonBin = resolveSscmaPython();
 
-      if (!hasPython || !hasSscma || !hasVela) {
+      if (!pythonBin || !hasSscma || !hasVela) {
         const msg =
-          '[INFO] Colab T4 GPU / Seeed-Studio/ModelAssistant / ethos-u-vela toolchain is not present on this preview host. ' +
+          '[INFO] Colab T4 GPU / Seeed-Studio/ModelAssistant / ethos-u-vela toolchain is not present on this host. ' +
           'Run colab_setup.sh in a Google Colab T4 GPU runtime to execute live SSCMA training & Vela NPU compilation.';
         job.logs.push(msg);
         job.status = 'failed';
@@ -718,94 +770,141 @@ async function startServer(): Promise<void> {
         workerArgs.push('--no-augment-mosaic');
       }
 
-      const proc = spawn('python3', workerArgs, { shell: false });
+      const venvBinDir = path.dirname(pythonBin);
+      const workerEnv = {
+        ...process.env,
+        PATH: venvBinDir !== '.' ? `${venvBinDir}:${process.env.PATH || ''}` : process.env.PATH,
+      };
+      const proc = spawn(pythonBin, workerArgs, { shell: false, env: workerEnv });
 
       let stdoutBuf = '';
-      proc.stdout.on('data', async (chunk: Buffer) => {
+      let stdoutQueue: Promise<void> = Promise.resolve();
+      let doneEmitted = false;
+
+      const handleWorkerLine = async (raw: string) => {
+        if (!raw.trim()) return;
+        let evt: {
+          event: string;
+          message?: string;
+          epoch?: number;
+          loss?: number | null;
+          boxLoss?: number | null;
+          clsLoss?: number | null;
+          map50?: number | null;
+          map5095?: number | null;
+          status?: TrainingJobRecord['status'];
+          velaTflitePath?: string;
+          sramKb?: number | null;
+          latencyMs?: number | null;
+          modelSizeKb?: number;
+          velaOptimized?: boolean;
+        } | null = null;
+
+        try {
+          evt = JSON.parse(raw);
+        } catch {
+          job.logs.push(raw);
+          broadcastSse(channel, 'log', { line: raw, level: 'info' });
+          return;
+        }
+
+        if (!evt || typeof evt.event !== 'string') return;
+
+        if (evt.event === 'log' && evt.message) {
+          job.logs.push(evt.message);
+          broadcastSse(channel, 'log', { line: evt.message, level: 'info' });
+        } else if (evt.event === 'metric') {
+          const ep = evt.epoch ?? job.currentEpoch;
+          job.currentEpoch = ep;
+          const loss = evt.loss ?? job.metrics.latestLoss;
+          const map50 = evt.map50 ?? job.metrics.latestMap50;
+          job.metrics.latestLoss = loss;
+          job.metrics.latestMap50 = map50;
+          job.metrics.history.push({
+            epoch: ep,
+            loss,
+            boxLoss: evt.boxLoss ?? null,
+            clsLoss: evt.clsLoss ?? null,
+            map50,
+            map5095: evt.map5095 ?? null,
+          });
+          broadcastSse(channel, 'metric', {
+            epoch: ep,
+            metrics: job.metrics,
+          });
+          await updateTrainingJob(jobId, {
+            currentEpoch: ep,
+            metrics: job.metrics,
+            logs: job.logs.slice(-200),
+          });
+        } else if (evt.event === 'status' && evt.status) {
+          job.status = evt.status;
+          broadcastSse(channel, 'status', { status: evt.status });
+          await updateTrainingJob(jobId, { status: evt.status });
+        } else if (evt.event === 'completed' && evt.velaTflitePath) {
+          try {
+            const buf = fs.readFileSync(evt.velaTflitePath);
+            const isVela = evt.velaOptimized ?? true;
+            const modelKey = `models/${jobId}/${isVela ? 'model_int8_vela.tflite' : 'model_float32.tflite'}`;
+            await putObject(modelKey, buf, 'application/octet-stream');
+            job.status = 'completed';
+            job.rustfsTfliteVelaKey = modelKey;
+            job.metrics.npuSramKb = evt.sramKb ?? 0;
+            job.metrics.modelSizeKb = evt.modelSizeKb ?? Math.round(buf.byteLength / 1024);
+            job.metrics.estimatedLatencyMs = evt.latencyMs ?? 0;
+            job.metrics.velaOptimized = isVela;
+            await updateTrainingJob(jobId, {
+              status: 'completed',
+              rustfsTfliteVelaKey: modelKey,
+              metrics: job.metrics,
+              logs: job.logs.slice(-200),
+            });
+            doneEmitted = true;
+            broadcastSse(channel, 'done', {
+              status: 'completed',
+              jobId,
+              modelKey,
+              metrics: job.metrics,
+            });
+          } catch (artifactErr) {
+            const msg = `[ERROR] Failed to persist trained model artifact (${evt.velaTflitePath}): ${(artifactErr as Error).message}`;
+            job.logs.push(msg);
+            job.status = 'failed';
+            broadcastSse(channel, 'log', { line: msg, level: 'error' });
+          }
+        } else if (evt.event === 'error' && evt.message) {
+          const msg = `[ERROR] ${evt.message}`;
+          job.logs.push(msg);
+          broadcastSse(channel, 'log', { line: msg, level: 'error' });
+        }
+      };
+
+      const enqueueLines = (lines: string[]) => {
+        stdoutQueue = stdoutQueue
+          .then(async () => {
+            for (const line of lines) {
+              await handleWorkerLine(line);
+            }
+          })
+          .catch((qErr) => {
+            const msg = `[ERROR] Worker stream processing error: ${(qErr as Error).message}`;
+            job.logs.push(msg);
+            broadcastSse(channel, 'log', { line: msg, level: 'error' });
+          });
+      };
+
+      proc.stdout.on('data', (chunk: Buffer) => {
         stdoutBuf += chunk.toString('utf8');
         const lines = stdoutBuf.split('\n');
         stdoutBuf = lines.pop() || '';
-        for (const raw of lines) {
-          if (!raw.trim()) continue;
-          try {
-            const evt = JSON.parse(raw) as {
-              event: string;
-              message?: string;
-              epoch?: number;
-              loss?: number | null;
-              boxLoss?: number | null;
-              clsLoss?: number | null;
-              map50?: number | null;
-              map5095?: number | null;
-              status?: TrainingJobRecord['status'];
-              velaTflitePath?: string;
-              sramKb?: number | null;
-              latencyMs?: number | null;
-              modelSizeKb?: number;
-              velaOptimized?: boolean;
-            };
-            if (evt.event === 'log' && evt.message) {
-              job.logs.push(evt.message);
-              broadcastSse(channel, 'log', { line: evt.message, level: 'info' });
-            } else if (evt.event === 'metric') {
-              const ep = evt.epoch ?? job.currentEpoch;
-              job.currentEpoch = ep;
-              const loss = evt.loss ?? job.metrics.latestLoss;
-              const map50 = evt.map50 ?? job.metrics.latestMap50;
-              job.metrics.latestLoss = loss;
-              job.metrics.latestMap50 = map50;
-              job.metrics.history.push({
-                epoch: ep,
-                loss,
-                boxLoss: evt.boxLoss ?? null,
-                clsLoss: evt.clsLoss ?? null,
-                map50,
-                map5095: evt.map5095 ?? null,
-              });
-              broadcastSse(channel, 'metric', {
-                epoch: ep,
-                metrics: job.metrics,
-              });
-              await updateTrainingJob(jobId, {
-                currentEpoch: ep,
-                metrics: job.metrics,
-                logs: job.logs.slice(-200),
-              });
-            } else if (evt.event === 'status' && evt.status) {
-              job.status = evt.status;
-              broadcastSse(channel, 'status', { status: evt.status });
-              await updateTrainingJob(jobId, { status: evt.status });
-            } else if (evt.event === 'completed' && evt.velaTflitePath) {
-              const buf = fs.readFileSync(evt.velaTflitePath);
-              const isVela = evt.velaOptimized ?? true;
-              const modelKey = `models/${jobId}/${isVela ? 'model_int8_vela.tflite' : 'model_float32.tflite'}`;
-              await putObject(modelKey, buf, 'application/octet-stream');
-              job.status = 'completed';
-              job.rustfsTfliteVelaKey = modelKey;
-              job.metrics.npuSramKb = evt.sramKb ?? 0;
-              job.metrics.modelSizeKb = evt.modelSizeKb ?? Math.round(buf.byteLength / 1024);
-              job.metrics.estimatedLatencyMs = evt.latencyMs ?? 0;
-              job.metrics.velaOptimized = isVela;
-              await updateTrainingJob(jobId, {
-                status: 'completed',
-                rustfsTfliteVelaKey: modelKey,
-                metrics: job.metrics,
-                logs: job.logs.slice(-200),
-              });
-              broadcastSse(channel, 'done', {
-                status: 'completed',
-                jobId,
-                modelKey,
-                metrics: job.metrics,
-              });
-            } else if (evt.event === 'error' && evt.message) {
-              job.logs.push(`[ERROR] ${evt.message}`);
-              broadcastSse(channel, 'log', { line: evt.message, level: 'error' });
-            }
-          } catch {
-            job.logs.push(raw);
-            broadcastSse(channel, 'log', { line: raw, level: 'info' });
-          }
+        enqueueLines(lines);
+      });
+
+      proc.stdout.on('end', () => {
+        if (stdoutBuf.trim()) {
+          const tail = stdoutBuf;
+          stdoutBuf = '';
+          enqueueLines([tail]);
         }
       });
 
@@ -816,11 +915,44 @@ async function startServer(): Promise<void> {
         }
       });
 
+      proc.on('error', async (spawnErr) => {
+        const msg = `[ERROR] Failed to spawn training worker (${pythonBin}): ${spawnErr.message}`;
+        job.logs.push(msg);
+        job.status = 'failed';
+        await updateTrainingJob(jobId, { status: 'failed', logs: job.logs.slice(-200) });
+        broadcastSse(channel, 'log', { line: msg, level: 'error' });
+        if (!doneEmitted) {
+          doneEmitted = true;
+          broadcastSse(channel, 'done', { status: 'failed', jobId });
+        }
+      });
+
       proc.on('close', async (code) => {
-        if (code !== 0 && job.status !== 'completed') {
+        await stdoutQueue;
+        if (job.status !== 'completed') {
+          if (code === 0) {
+            const msg = `[ERROR] Worker exited (code 0) without producing a completed model artifact.`;
+            job.logs.push(msg);
+            broadcastSse(channel, 'log', { line: msg, level: 'error' });
+          } else {
+            const msg = `[ERROR] Training worker exited with status code ${code ?? 'unknown'}. See logs above or .data/training_runs/${jobId}/error_trace.log.`;
+            job.logs.push(msg);
+            broadcastSse(channel, 'log', { line: msg, level: 'error' });
+          }
           job.status = 'failed';
           await updateTrainingJob(jobId, { status: 'failed', logs: job.logs.slice(-200) });
-          broadcastSse(channel, 'done', { status: 'failed', jobId });
+          if (!doneEmitted) {
+            doneEmitted = true;
+            broadcastSse(channel, 'done', { status: 'failed', jobId });
+          }
+        } else if (!doneEmitted) {
+          doneEmitted = true;
+          broadcastSse(channel, 'done', {
+            status: 'completed',
+            jobId,
+            modelKey: job.rustfsTfliteVelaKey,
+            metrics: job.metrics,
+          });
         }
       });
     } catch (err) {

@@ -376,24 +376,25 @@ export async function updateSampleAnnotations(
   sampleId: string,
   yoloAnnotations: YoloBox[],
   split?: 'train' | 'val',
-): Promise<void> {
+): Promise<boolean> {
   if (pgDb) {
-    await pgDb
+    const rows = await pgDb
       .update(schema.datasetSamples)
       .set({
         yoloAnnotations,
         ...(split ? { split } : {}),
       })
-      .where(eq(schema.datasetSamples.id, sampleId));
-    return;
+      .where(eq(schema.datasetSamples.id, sampleId))
+      .returning({ id: schema.datasetSamples.id });
+    return rows.length > 0;
   }
   const store = readLocalStore();
   const target = store.samples.find((s) => s.id === sampleId);
-  if (target) {
-    target.yoloAnnotations = yoloAnnotations;
-    if (split) target.split = split;
-    writeLocalStore(store);
-  }
+  if (!target) return false;
+  target.yoloAnnotations = yoloAnnotations;
+  if (split) target.split = split;
+  writeLocalStore(store);
+  return true;
 }
 
 export async function deleteDatasetSample(sampleId: string): Promise<string | null> {

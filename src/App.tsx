@@ -679,6 +679,14 @@ export default function App() {
           level?: 'info' | 'error';
         };
         appendLog('training', parsed.line, parsed.level || 'info');
+        setActiveTrainingJob((prev) =>
+          prev
+            ? {
+                ...prev,
+                logs: [...prev.logs.slice(-149), parsed.line],
+              }
+            : prev,
+        );
       });
 
       es.addEventListener('metric', (evt) => {

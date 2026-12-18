@@ -300,7 +300,8 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
 
   const handleNavigateSample = async (delta: number) => {
     if (!annotatingSample || samples.length === 0) return;
-    await saveCurrentAnnotation();
+    const ok = await saveCurrentAnnotation();
+    if (!ok) return;
     const curIdx = samples.findIndex((s) => s.id === annotatingSample.id);
     if (curIdx === -1) return;
     const nextIdx = (curIdx + delta + samples.length) % samples.length;
@@ -655,7 +656,7 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                 <span className="text-[#605E5C] text-[11px] font-medium">Epochs</span>
                 <input
                   type="number"
-                  min={5}
+                  min={1}
                   max={300}
                   value={hyperparams.epochs}
                   onChange={(e) =>
@@ -866,6 +867,39 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                   </div>
                 </div>
               </div>
+
+              {activeJob && (activeJob.logs.length > 0 || activeJob.status === 'failed') && (
+                <div className="mt-3 rounded border border-[#E1DFDD] bg-[#FAF9F8] overflow-hidden">
+                  <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-[#E1DFDD] bg-white text-[11px]">
+                    <span className="font-medium text-[#323130]">
+                      Worker Execution Trace ({activeJob.id})
+                    </span>
+                    <span className="font-mono-tabular text-[#605E5C]">
+                      {activeJob.logs.length} lines
+                    </span>
+                  </div>
+                  <div className="max-h-40 overflow-y-auto p-2 font-mono-tabular text-[11px] leading-relaxed space-y-0.5 bg-[#FFFFFF]">
+                    {activeJob.logs.slice(-60).map((line, i) => {
+                      const isErr = line.includes('[ERROR]') || line.includes('Traceback') || line.includes('Error:');
+                      const isStage = line.includes('[STAGE');
+                      return (
+                        <div
+                          key={i}
+                          className={
+                            isErr
+                              ? 'text-[#A4262C] font-medium'
+                              : isStage
+                                ? 'text-[#005A9E] font-semibold'
+                                : 'text-[#323130]'
+                          }
+                        >
+                          {line}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
