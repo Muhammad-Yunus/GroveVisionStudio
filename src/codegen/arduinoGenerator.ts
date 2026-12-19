@@ -808,6 +808,10 @@ export function validateExecutionGraph(graph: SerializedGraph): {
   const pinOwners = new Map<number, string[]>();
   const claimPin = (pin: number, owner: string) => {
     if (!Number.isFinite(pin)) return;
+    if (!Number.isInteger(pin) || pin < 0 || pin > 48) {
+      problems.push(`Invalid GPIO pin (${pin}) on ${owner}; ESP32-S3 supports GPIO 0..48.`);
+      return;
+    }
     const list = pinOwners.get(pin) ?? [];
     list.push(owner);
     pinOwners.set(pin, list);
@@ -846,7 +850,24 @@ export function validateExecutionGraph(graph: SerializedGraph): {
 }
 
 function escapeCppString(raw: string): string {
-  return raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return raw
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t');
+}
+
+function safeInt(raw: unknown, fallback: number, min = -1000000, max = 10000000): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function safeFloat(raw: unknown, fallback: number, min = -1000000, max = 1000000): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
 }
 
 function parseResolution(resStr: string): [number, number] {
@@ -919,14 +940,14 @@ export function generateArduinoSketch(
   const enableWeb = Boolean(webNode || drawerNode);
 
   const useI2c = (!uartNode && Boolean(i2cNode)) || (hardware.transport === 'i2c' && Boolean(i2cNode));
-  const baudRate = Number(uartNode?.data.params.baudRate ?? hardware.baudRate ?? 921600);
-  const rxPin = Number(uartNode?.data.params.rxPin ?? hardware.uartRxPin ?? 44);
-  const txPin = Number(uartNode?.data.params.txPin ?? hardware.uartTxPin ?? 43);
+  const baudRate = safeInt(uartNode?.data.params.baudRate ?? hardware.baudRate ?? 921600, 921600, 9600, 4000000);
+  const rxPin = safeInt(uartNode?.data.params.rxPin ?? hardware.uartRxPin ?? 44, 44, 0, 48);
+  const txPin = safeInt(uartNode?.data.params.txPin ?? hardware.uartTxPin ?? 43, 43, 0, 48);
   const includeImage = !useI2c && Boolean(uartNode?.data.params.includeImage ?? true);
 
-  const sdaPin = Number(i2cNode?.data.params.sdaPin ?? hardware.i2cSdaPin ?? 5);
-  const sclPin = Number(i2cNode?.data.params.sclPin ?? hardware.i2cSclPin ?? 6);
-  const i2cClock = Number(i2cNode?.data.params.clockHz ?? 400000);
+  const sdaPin = safeInt(i2cNode?.data.params.sdaPin ?? hardware.i2cSdaPin ?? 5, 5, 0, 48);
+  const sclPin = safeInt(i2cNode?.data.params.sclPin ?? hardware.i2cSclPin ?? 6, 6, 0, 48);
+  const i2cClock = safeInt(i2cNode?.data.params.clockHz ?? 400000, 400000, 50000, 1000000);
   const rawI2cAddr = String(i2cNode?.data.params.i2cAddress ?? '0x62').trim();
   const parsedI2cAddr =
     rawI2cAddr.startsWith('0x') || rawI2cAddr.startsWith('0X')
@@ -945,32 +966,33 @@ export function generateArduinoSketch(
     String(wifiNode?.data.params.password ?? hardware.wifiPassword ?? '12345678'),
   );
   const wifiMode = String(wifiNode?.data.params.mode ?? hardware.wifiMode ?? 'AP');
-  const port = Number(webNode?.data.params.port ?? hardware.webServerPort ?? 80);
-  const streamRoute = escapeCppString(String(webNode?.data.params.route ?? '/api/stream'));
+  const port = safeInt(webNode?.data.params.port ?? hardware.webServerPort ?? 80, 80, 1, 65535);
+  const streamRouteRaw = String(webNode?.data.params.route ?? '/api/stream').trim() || '/api/stream';
+  const streamRoute = escapeCppString(streamRouteRaw.startsWith('/') ? streamRouteRaw : `/${streamRouteRaw}`);
 
   const modelFile = String(aiNode?.data.params.modelFile ?? hardware.selectedModelName);
-  const confMin = Number(filterNode?.data.params.minScore ?? aiNode?.data.params.confidenceMin ?? 65);
-  const gpioMinScore = Number(gpioNode?.data.params.minScore ?? confMin);
-  const serialBaud = Number(serialNode?.data.params.baudRate ?? 115200);
+  const confMin = safeInt(filterNode?.data.params.minScore ?? aiNode?.data.params.confidenceMin ?? 65, 65, 0, 100);
+  const gpioMinScore = safeInt(gpioNode?.data.params.minScore ?? confMin, confMin, 0, 100);
+  const serialBaud = safeInt(serialNode?.data.params.baudRate ?? 115200, 115200, 9600, 2000000);
   const resolution = String(camNode?.data.params.resolution ?? hardware.inputResolution ?? '240x240');
   const [frameW, frameH] = parseResolution(resolution);
 
   // Tracker & Counter params
-  const maxTracks = Math.min(32, Math.max(4, Number(trackerNode?.data.params.maxTracks ?? 16)));
-  const trackerIouPct = Number(trackerNode?.data.params.iouThresholdPct ?? 25);
-  const trackerMaxDistPx = Number(trackerNode?.data.params.maxDistPx ?? 55);
-  const trackerMaxMissed = Number(trackerNode?.data.params.maxMissedFrames ?? 6);
+  const maxTracks = safeInt(trackerNode?.data.params.maxTracks ?? 16, 16, 4, 32);
+  const trackerIouPct = safeInt(trackerNode?.data.params.iouThresholdPct ?? 25, 25, 5, 95);
+  const trackerMaxDistPx = safeInt(trackerNode?.data.params.maxDistPx ?? 55, 55, 5, 500);
+  const trackerMaxMissed = safeInt(trackerNode?.data.params.maxMissedFrames ?? 6, 6, 1, 60);
   const lineOrientation = String(counterNode?.data.params.orientation ?? 'vertical');
-  const linePosPct = Math.min(95, Math.max(5, Number(counterNode?.data.params.linePosPct ?? 50)));
-  const minTrackAge = Math.max(1, Number(counterNode?.data.params.minTrackAge ?? 2));
+  const linePosPct = safeInt(counterNode?.data.params.linePosPct ?? 50, 50, 5, 95);
+  const minTrackAge = safeInt(counterNode?.data.params.minTrackAge ?? 2, 2, 1, 30);
   const bidirectional = Boolean(counterNode?.data.params.bidirectional ?? true);
 
   // ROI params
-  const roiXPct = Number(roiNode?.data.params.xPct ?? 20);
-  const roiYPct = Number(roiNode?.data.params.yPct ?? 20);
-  const roiWPct = Number(roiNode?.data.params.wPct ?? 60);
-  const roiHPct = Number(roiNode?.data.params.hPct ?? 60);
-  const roiMinDwellMs = Number(roiNode?.data.params.minDwellMs ?? 800);
+  const roiXPct = safeInt(roiNode?.data.params.xPct ?? 20, 20, 0, 95);
+  const roiYPct = safeInt(roiNode?.data.params.yPct ?? 20, 20, 0, 95);
+  const roiWPct = safeInt(roiNode?.data.params.wPct ?? 60, 60, 5, 100);
+  const roiHPct = safeInt(roiNode?.data.params.hPct ?? 60, 60, 5, 100);
+  const roiMinDwellMs = safeInt(roiNode?.data.params.minDwellMs ?? 800, 800, 0, 600000);
   const roiFilterOutside = Boolean(roiNode?.data.params.filterOutside ?? false);
 
   // Drawer params
@@ -979,7 +1001,7 @@ export function generateArduinoSketch(
   const drawTrails = Boolean(drawerNode?.data.params.drawTrails ?? enableTracker);
   const drawTripwire = Boolean(drawerNode?.data.params.drawTripwire ?? Boolean(counterNode));
   const drawRoiZone = Boolean(drawerNode?.data.params.drawRoiZone ?? Boolean(roiNode));
-  const strokeWidth = Math.max(1, Math.min(6, Number(drawerNode?.data.params.strokeWidth ?? 2)));
+  const strokeWidth = safeInt(drawerNode?.data.params.strokeWidth ?? 2, 2, 1, 6);
 
   const lines: string[] = [
     '// Generated deterministically by Grove Vision Studio',
@@ -1091,8 +1113,8 @@ export function generateArduinoSketch(
 
   if (debounceNode) {
     lines.push(`// @node ${debounceNode.id}`);
-    lines.push(`const int DEBOUNCE_MIN_FRAMES = ${Math.max(1, Number(debounceNode.data.params.minFrames ?? 3))};`);
-    lines.push(`const unsigned long DEBOUNCE_HOLD_MS = ${Math.max(0, Number(debounceNode.data.params.holdMs ?? 1200))};`);
+    lines.push(`const int DEBOUNCE_MIN_FRAMES = ${safeInt(debounceNode.data.params.minFrames ?? 3, 3, 1, 60)};`);
+    lines.push(`const unsigned long DEBOUNCE_HOLD_MS = ${safeInt(debounceNode.data.params.holdMs ?? 1200, 1200, 0, 600000)};`);
     lines.push('int consecutiveHitFrames = 0;');
     lines.push('unsigned long debounceLatchUntilMs = 0;');
     lines.push('bool debouncedActive = false;');
@@ -1107,11 +1129,11 @@ export function generateArduinoSketch(
 
   if (servoNode) {
     lines.push(`// @node ${servoNode.id}`);
-    lines.push(`const int SERVO_PIN = ${Number(servoNode.data.params.gpioPin ?? 2)};`);
-    lines.push(`const int SERVO_MIN_DEG = ${Number(servoNode.data.params.minAngle ?? 20)};`);
-    lines.push(`const int SERVO_MAX_DEG = ${Number(servoNode.data.params.maxAngle ?? 160)};`);
-    lines.push(`const int SERVO_DEADBAND_PX = ${Number(servoNode.data.params.deadbandPx ?? 14)};`);
-    lines.push(`const float SERVO_STEP_GAIN = ${Number(servoNode.data.params.stepGain ?? 0.28)}f;`);
+    lines.push(`const int SERVO_PIN = ${safeInt(servoNode.data.params.gpioPin ?? 2, 2, 0, 48)};`);
+    lines.push(`const int SERVO_MIN_DEG = ${safeInt(servoNode.data.params.minAngle ?? 20, 20, 0, 180)};`);
+    lines.push(`const int SERVO_MAX_DEG = ${safeInt(servoNode.data.params.maxAngle ?? 160, 160, 0, 180)};`);
+    lines.push(`const int SERVO_DEADBAND_PX = ${safeInt(servoNode.data.params.deadbandPx ?? 14, 14, 0, 240)};`);
+    lines.push(`const float SERVO_STEP_GAIN = ${safeFloat(servoNode.data.params.stepGain ?? 0.28, 0.28, 0.01, 5.0).toFixed(3)}f;`);
     lines.push('float currentServoDeg = 90.0f;');
     lines.push('void writeServoAngle(float deg) {');
     lines.push('  float clamped = constrain(deg, (float)SERVO_MIN_DEG, (float)SERVO_MAX_DEG);');
@@ -1127,22 +1149,22 @@ export function generateArduinoSketch(
 
   if (alertNode) {
     lines.push(`// @node ${alertNode.id}`);
-    lines.push(`const int ALERT_PIN = ${Number(alertNode.data.params.gpioPin ?? 4)};`);
+    lines.push(`const int ALERT_PIN = ${safeInt(alertNode.data.params.gpioPin ?? 4, 4, 0, 48)};`);
     lines.push(`const bool ALERT_USE_TONE = ${Boolean(alertNode.data.params.useTone ?? false) ? 'true' : 'false'};`);
-    lines.push(`const int ALERT_FREQ_HZ = ${Number(alertNode.data.params.freqHz ?? 2400)};`);
+    lines.push(`const int ALERT_FREQ_HZ = ${safeInt(alertNode.data.params.freqHz ?? 2400, 2400, 50, 20000)};`);
     lines.push('unsigned long alertOffAtMs = 0;');
   }
 
   if (gpioNode) {
     lines.push(`// @node ${gpioNode.id}`);
-    lines.push(`const int TRIGGER_PIN = ${Number(gpioNode.data.params.gpioPin ?? 3)};`);
+    lines.push(`const int TRIGGER_PIN = ${safeInt(gpioNode.data.params.gpioPin ?? 3, 3, 0, 48)};`);
   }
 
   if (sdNode) {
     lines.push(`// @node ${sdNode.id}`);
-    lines.push(`const int SD_CS_PIN = ${Number(sdNode.data.params.csPin ?? 21)};`);
+    lines.push(`const int SD_CS_PIN = ${safeInt(sdNode.data.params.csPin ?? 21, 21, 0, 48)};`);
     lines.push(`const char* SD_LOG_PATH = "${escapeCppString(String(sdNode.data.params.filePath ?? '/detections.csv'))}";`);
-    lines.push(`const unsigned long SD_LOG_INTERVAL_MS = ${Number(sdNode.data.params.logIntervalMs ?? 1000)};`);
+    lines.push(`const unsigned long SD_LOG_INTERVAL_MS = ${safeInt(sdNode.data.params.logIntervalMs ?? 1000, 1000, 50, 3600000)};`);
     lines.push('bool sdReady = false;');
     lines.push('unsigned long lastSdLogMs = 0;');
   }
@@ -1151,7 +1173,7 @@ export function generateArduinoSketch(
     lines.push(`// @node ${webhookNode.id}`);
     lines.push(`const char* WEBHOOK_URL = "${escapeCppString(String(webhookNode.data.params.url ?? ''))}";`);
     lines.push('unsigned long lastWebhookMs = 0;');
-    lines.push(`const unsigned long WEBHOOK_COOLDOWN_MS = ${Number(webhookNode.data.params.cooldownMs ?? 3000)};`);
+    lines.push(`const unsigned long WEBHOOK_COOLDOWN_MS = ${safeInt(webhookNode.data.params.cooldownMs ?? 3000, 3000, 100, 3600000)};`);
   }
 
   if (enableTracker) {
@@ -1397,8 +1419,8 @@ export function generateArduinoSketch(
   }
 
   if (filterNode) {
-    const targetClsId = Number(filterNode.data.params.targetClassId ?? -1);
-    const maxDets = Math.max(1, Number(filterNode.data.params.maxDetections ?? 10));
+    const targetClsId = safeInt(filterNode.data.params.targetClassId ?? -1, -1, -1, 1000);
+    const maxDets = safeInt(filterNode.data.params.maxDetections ?? 10, 10, 1, 64);
     lines.push(`    // @node ${filterNode.id}`);
     lines.push('    {');
     lines.push('      std::vector<DetectedObj> kept;');
@@ -1700,7 +1722,7 @@ export function generateArduinoSketch(
   }
 
   if (webhookNode) {
-    const hookMinScore = Number(webhookNode.data.params.minScore ?? confMin);
+    const hookMinScore = safeInt(webhookNode.data.params.minScore ?? confMin, confMin, 0, 100);
     lines.push(`    // @node ${webhookNode.id}`);
     lines.push('    bool hookCondition = false;');
     if (counterNode && !roiNode) {

@@ -187,11 +187,13 @@ echo "  [OK] arduino-cli verified ($("$ARDUINO_CLI_PATH" version)) & XIAO ESP32S
 
 # 5. Python + ModelAssistant (SSCMA) + onnx2tf + Arm Ethos-U Vela
 echo "[5/6] Installing ModelAssistant (SSCMA) + Arm Ethos-U Vela worker toolchain..."
-PYTHON_BIN="${SSCMA_PYTHON:-$(command -v python3)}"
-PY_OK="$("$PYTHON_BIN" -c 'import sys; print(1 if sys.version_info >= (3, 10) else 0)')"
-if [ "$PY_OK" != "1" ]; then
-  echo "[ERROR] Python >= 3.10 required for ModelAssistant & Vela (found $("$PYTHON_BIN" --version))." >&2
+PYTHON_BIN="${SSCMA_PYTHON:-$(command -v python3.12 || command -v python3)}"
+PY_OK="$("$PYTHON_BIN" -c 'import sys; print(1 if sys.version_info >= (3, 12) else (2 if sys.version_info >= (3, 10) else 0))')"
+if [ "$PY_OK" = "0" ]; then
+  echo "[ERROR] Python >= 3.10 required (3.12 recommended for onnx2tf>=2.5.0). Found $("$PYTHON_BIN" --version)." >&2
   exit 1
+elif [ "$PY_OK" = "2" ]; then
+  echo "[WARN] Detected $("$PYTHON_BIN" --version); onnx2tf>=2.5.0 officially requires Python >=3.12 (Colab default). Attempting install..."
 fi
 
 SSCMA_DIR="${SSCMA_DIR:-/content/ModelAssistant}"
@@ -207,19 +209,27 @@ fi
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 "$PYTHON_BIN" -m pip install -q --upgrade pip setuptools wheel packaging pyserial
 retry_cmd "$PYTHON_BIN" -m pip install -q --prefer-binary --upgrade-strategy only-if-needed -r "$SSCMA_DIR/requirements.txt"
+# NOTE: ModelAssistant tools/export.py uses onnx2tf flatbuffer-direct path (ai-edge-litert + protobuf 7.x),
+# NOT TensorFlow SavedModel; omit tf-keras/tensorflow here to prevent protobuf/numpy dependency conflicts.
 retry_cmd "$PYTHON_BIN" -m pip install -q --prefer-binary --upgrade-strategy only-if-needed \
-  "numpy>=1.23.0,<2.3.0" six "onnx2tf>=2.5.0,<=2.6.8" onnx-graphsurgeon sng4onnx sne4onnx onnxoptimizer ai-edge-litert flatbuffers tf-keras
+  "numpy>=1.23.0,<2.3.0" "ethos-u-vela>=4.2.0,<=5.1.0" \
+  six "onnx2tf>=2.5.0,<=2.6.8" onnx-graphsurgeon sng4onnx sne4onnx onnxoptimizer ai-edge-litert flatbuffers
 "$PYTHON_BIN" -m pip install -q -e "$SSCMA_DIR" --no-deps || true
 
 "$PYTHON_BIN" -m py_compile server/workers/train_sscma.py
 "$PYTHON_BIN" - <<PYVERIFY
 import os, sys
-sys.path.insert(0, os.environ["SSCMA_DIR"])
+from pathlib import Path
+sscma_dir = Path(os.environ["SSCMA_DIR"])
+sys.path.insert(0, str(sscma_dir))
+assert (sscma_dir / "tools" / "export.py").exists(), "Missing tools/export.py"
+assert (sscma_dir / "tools" / "vela_config.ini").exists(), "Missing tools/vela_config.ini"
 import numpy as np
-import torch, cv2, PIL, onnx, onnx2tf, mmengine, sscma
+import torch, cv2, PIL, onnx, onnxsim, onnx2tf, ai_edge_litert, flatbuffers, onnx_graphsurgeon, sng4onnx, sne4onnx, onnxoptimizer, mmengine, sscma
+assert hasattr(torch, "kthvalue"), "PyTorch kthvalue missing for Conv2d L1 pruning"
 major_minor = tuple(int(x) for x in np.__version__.split(".")[:2])
 assert (1, 23) <= major_minor < (2, 3), f"Incompatible numpy {np.__version__}"
-print(f"  [OK] Python toolchain verified: torch={torch.__version__}, numpy={np.__version__}, cuda={torch.cuda.is_available()}")
+print(f"  [OK] Pruning + Vela toolchain verified: torch={torch.__version__}, numpy={np.__version__}, cuda={torch.cuda.is_available()}")
 PYVERIFY
 vela --version
 

@@ -1,4 +1,4 @@
-import { pgTable, text, jsonb, timestamp, integer } from 'drizzle-orm/pg-core';
+import { sqliteTable, text, integer } from 'drizzle-orm/sqlite-core';
 import type {
   HardwareConfig,
   SerializedGraph,
@@ -7,28 +7,34 @@ import type {
   TrainingJobRecord,
 } from '../types/studio.ts';
 
-export const projects = pgTable('projects', {
+export const projects = sqliteTable('projects', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
   preset: text('preset').notNull().default('YOLO-Swift'),
-  hardwareConfig: jsonb('hardware_config').$type<HardwareConfig>().notNull(),
-  nodeGraph: jsonb('node_graph').$type<SerializedGraph>().notNull(),
+  hardwareConfig: text('hardware_config', { mode: 'json' }).$type<HardwareConfig>().notNull(),
+  nodeGraph: text('node_graph', { mode: 'json' }).$type<SerializedGraph>().notNull(),
   generatedIno: text('generated_ino').notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp_ms' })
+    .$defaultFn(() => new Date())
+    .notNull(),
+  updatedAt: integer('updated_at', { mode: 'timestamp_ms' })
+    .$defaultFn(() => new Date())
+    .notNull(),
 });
 
-export const datasets = pgTable('datasets', {
+export const datasets = sqliteTable('datasets', {
   id: text('id').primaryKey(),
   projectId: text('project_id')
     .notNull()
     .references(() => projects.id, { onDelete: 'cascade' }),
   name: text('name').notNull(),
-  classNames: jsonb('class_names').$type<string[]>().notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  classNames: text('class_names', { mode: 'json' }).$type<string[]>().notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp_ms' })
+    .$defaultFn(() => new Date())
+    .notNull(),
 });
 
-export const datasetSamples = pgTable('dataset_samples', {
+export const datasetSamples = sqliteTable('dataset_samples', {
   id: text('id').primaryKey(),
   datasetId: text('dataset_id')
     .notNull()
@@ -41,11 +47,13 @@ export const datasetSamples = pgTable('dataset_samples', {
   width: integer('width').notNull().default(240),
   height: integer('height').notNull().default(240),
   split: text('split').notNull().default('train'),
-  yoloAnnotations: jsonb('yolo_annotations').$type<YoloBox[]>().notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  yoloAnnotations: text('yolo_annotations', { mode: 'json' }).$type<YoloBox[]>().notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp_ms' })
+    .$defaultFn(() => new Date())
+    .notNull(),
 });
 
-export const trainingJobs = pgTable('training_jobs', {
+export const trainingJobs = sqliteTable('training_jobs', {
   id: text('id').primaryKey(),
   projectId: text('project_id')
     .notNull()
@@ -54,17 +62,21 @@ export const trainingJobs = pgTable('training_jobs', {
     .notNull()
     .references(() => datasets.id, { onDelete: 'cascade' }),
   modelArch: text('model_arch').notNull(),
-  hyperparams: jsonb('hyperparams').$type<TrainingHyperparams>().notNull(),
+  hyperparams: text('hyperparams', { mode: 'json' }).$type<TrainingHyperparams>().notNull(),
   status: text('status').notNull().default('queued'),
   currentEpoch: integer('current_epoch').notNull().default(0),
-  metrics: jsonb('metrics').$type<TrainingJobRecord['metrics']>().notNull(),
+  metrics: text('metrics', { mode: 'json' }).$type<TrainingJobRecord['metrics']>().notNull(),
   rustfsTfliteVelaKey: text('rustfs_tflite_vela_key'),
-  logs: jsonb('logs').$type<string[]>().notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  logs: text('logs', { mode: 'json' }).$type<string[]>().notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp_ms' })
+    .$defaultFn(() => new Date())
+    .notNull(),
+  updatedAt: integer('updated_at', { mode: 'timestamp_ms' })
+    .$defaultFn(() => new Date())
+    .notNull(),
 });
 
-export const firmwareBuilds = pgTable('firmware_builds', {
+export const firmwareBuilds = sqliteTable('firmware_builds', {
   id: text('id').primaryKey(),
   projectId: text('project_id')
     .notNull()
@@ -76,5 +88,7 @@ export const firmwareBuilds = pgTable('firmware_builds', {
   rustfsAppBinKey: text('rustfs_app_bin_key'),
   flashSizeBytes: integer('flash_size_bytes'),
   compilerLog: text('compiler_log').notNull().default(''),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  createdAt: integer('created_at', { mode: 'timestamp_ms' })
+    .$defaultFn(() => new Date())
+    .notNull(),
 });

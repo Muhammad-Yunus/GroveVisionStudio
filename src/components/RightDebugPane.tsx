@@ -31,6 +31,41 @@ interface RightDebugPaneProps {
 
 const BOX_PALETTE = ['#0078D4', '#008272', '#D97706', '#8764B8', '#A4262C'];
 
+const NumericParamInput: React.FC<{
+  value: number;
+  onCommit: (next: number) => void;
+}> = ({ value, onCommit }) => {
+  const [draft, setDraft] = useState<string>(Number.isFinite(value) ? String(value) : '0');
+
+  useEffect(() => {
+    setDraft(Number.isFinite(value) ? String(value) : '0');
+  }, [value]);
+
+  return (
+    <input
+      type="number"
+      value={draft}
+      onChange={(e) => {
+        const nextStr = e.target.value;
+        setDraft(nextStr);
+        if (nextStr.trim() !== '' && nextStr !== '-') {
+          const parsed = Number(nextStr);
+          if (Number.isFinite(parsed)) {
+            onCommit(parsed);
+          }
+        }
+      }}
+      onBlur={() => {
+        const parsed = Number(draft);
+        if (draft.trim() === '' || !Number.isFinite(parsed)) {
+          setDraft(Number.isFinite(value) ? String(value) : '0');
+        }
+      }}
+      className="w-full px-2.5 py-1.5 rounded border border-[#D2D0CE] text-[12px] font-mono-tabular focus:border-[#0078D4] focus:outline-none"
+    />
+  );
+};
+
 const POSE_LINKS: Array<[number, number]> = [
   [5, 6],
   [5, 7],
@@ -126,6 +161,7 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
   const lastFrameTimeRef = useRef<number>(0);
   const fpsRef = useRef<number>(0);
   const lastTrackedPayloadRef = useRef<SscmaInferencePayload | null>(null);
+  const lastTimedPayloadRef = useRef<SscmaInferencePayload | null>(null);
   const trackerGraphSigRef = useRef<string>('');
   const trackerStateRef = useRef<{
     nextId: number;
@@ -426,6 +462,8 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
     );
 
     const recordFrameTiming = () => {
+      if (!latestPayload || lastTimedPayloadRef.current === latestPayload) return;
+      lastTimedPayloadRef.current = latestPayload;
       const now = performance.now();
       if (lastFrameTimeRef.current > 0) {
         const dt = now - lastFrameTimeRef.current;
@@ -710,13 +748,9 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
                         <span>{val ? 'Enabled' : 'Disabled'}</span>
                       </label>
                     ) : typeof val === 'number' ? (
-                      <input
-                        type="number"
+                      <NumericParamInput
                         value={val}
-                        onChange={(e) =>
-                          onUpdateNodeParam(selectedNode.id, key, Number(e.target.value))
-                        }
-                        className="w-full px-2.5 py-1.5 rounded border border-[#D2D0CE] text-[12px] font-mono-tabular focus:border-[#0078D4] focus:outline-none"
+                        onCommit={(parsed) => onUpdateNodeParam(selectedNode.id, key, parsed)}
                       />
                     ) : (
                       <input

@@ -26,10 +26,19 @@
   }
 }
 
-.react-flow,
-.react-flow__pane,
+.react-flow {
+  isolation: isolate;
+  background-color: #FFFFFF !important;
+  color-scheme: light !important;
+}
+
+.react-flow__pane {
+  background-color: transparent !important;
+}
+
 .react-flow__background {
   background-color: #FFFFFF !important;
+  z-index: 0 !important;
   color-scheme: light !important;
 }
 

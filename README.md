@@ -10,7 +10,7 @@
 [![Target MCU](https://img.shields.io/badge/Target-XIAO%20ESP32S3%20%2B%20HX6538-0F766E?style=flat-square&logo=espressif&logoColor=white)](https://wiki.seeedstudio.com/grove_vision_ai_v2/)
 [![SSCMA & Vela](https://img.shields.io/badge/Edge%20ML-Seeed%20SSCMA%20%2B%20Ethos--U55%20Vela-107C10?style=flat-square)](https://github.com/Seeed-Studio/ModelAssistant)
 [![Colab T4 Runtime](https://img.shields.io/badge/Runtime-Google%20Colab%20T4%20%2B%20ngrok-F9AB00?style=flat-square&logo=googlecolab&logoColor=white)](./Grove_Vision_Studio_Colab_Runtime.ipynb)
-[![PostgreSQL + Drizzle](https://img.shields.io/badge/DB-PostgreSQL%20%2B%20Drizzle%20ORM-4169E1?style=flat-square&logo=postgresql&logoColor=white)](https://orm.drizzle.team/)
+[![SQLite + Drizzle](https://img.shields.io/badge/DB-SQLite%20%2B%20Drizzle%20ORM-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://orm.drizzle.team/)
 [![RustFS S3](https://img.shields.io/badge/Storage-RustFS%20S3-D97706?style=flat-square)](https://rustfs.com/)
 
 ---
@@ -60,10 +60,9 @@ grove-vision-studio/
 │   ├── main-code-view.png
 │   └── training-model-view.png
 ├── server/                                  # Express backend services & Python ML worker
-│   ├── db.ts                                # PostgreSQL (pg) + Drizzle ORM + local JSON fallback
+│   ├── db.ts                                # SQLite (better-sqlite3) + Drizzle ORM
 │   ├── gemini.ts                            # Server-side @google/genai assistant integration
-│   ├── schema.ts                            # Server DB schema definitions
-│   ├── storage.ts                           # RustFS S3-compatible client + local mirror fallback
+│   ├── storage.ts                           # RustFS S3-compatible client (strict, 503 if unconfigured)
 │   └── workers/
 │       └── train_sscma.py                   # Real SSCMA training, pruning, TFLite INT8 & Vela compiler
 ├── src/                                     # React 19 + TypeScript + Fluent UI v9 frontend
@@ -79,7 +78,7 @@ grove-vision-studio/
 │   │   └── TrainMlWorkspace.tsx             # 4-step COCO annotation -> SSCMA -> Vela pipeline
 │   ├── db/
 │   │   ├── drizzle.config.ts                # Drizzle Kit configuration
-│   │   └── schema.ts                        # PostgreSQL schema (projects, datasets, builds, jobs)
+│   │   └── schema.ts                        # SQLite schema (projects, datasets, builds, jobs)
 │   ├── hardware/
 │   │   ├── espFlasher.ts                    # esptool-js XIAO ESP32S3 USB flashing
 │   │   ├── sscmaSerial.ts                   # WebSerial SSCMA AT-protocol client & ESP monitor
@@ -121,8 +120,8 @@ flowchart LR
         Worker["Python T4 Worker\ntrain_sscma.py + ethos-u-vela"]
     end
 
-    subgraph Persistence["External / Local Persistence"]
-        PG[("PostgreSQL\nDrizzle ORM")]
+    subgraph Persistence["Persistence Layer"]
+        DB[("SQLite\nDrizzle ORM")]
         S3[("RustFS S3\nDatasets · .tflite · .bin")]
     end
 
@@ -135,7 +134,7 @@ flowchart LR
     Ngrok <--> API
     API --> Cli
     API --> Worker
-    API <--> PG
+    API <--> DB
     API <--> S3
     Worker --> S3
     Serial <-->|"UART 921600 / XMODEM"| GV2
@@ -146,7 +145,7 @@ flowchart LR
 ### Runtime Flow
 1. **Graph -> Firmware**: Editing nodes or choosing a preset in `NodeFlowEditor` deterministically updates the C++17 Arduino sketch (`arduinoGenerator.ts`) and synchronizes UART/I2C pin mappings on `DeviceDigitalTwin`.
 2. **Firmware Compile & Flash**: Clicking **Deploy & Flash** sends the `.ino` source to `POST /api/firmware/compile`, compiles via `arduino-cli` (`esp32:esp32:XIAO_ESP32S3`), streams build logs over SSE, stores `bootloader.bin` / `partitions.bin` / `sketch.ino.bin` in RustFS, and flashes the XIAO ESP32S3 directly from Chrome/Edge via `esptool-js`.
-3. **Training & Vela Compilation**: Annotated COCO samples are persisted to PostgreSQL + RustFS, then `train_sscma.py` executes real **ModelAssistant** training, structured pruning, TFLite INT8 quantization, and `vela` NPU compilation (`--accelerator-config ethos-u55-64`). The resulting `*_vela.tflite` is flashed to Grove Vision AI V2 via **XMODEM-1K**.
+3. **Training & Vela Compilation**: Annotated COCO samples are persisted to SQLite + RustFS S3, then `train_sscma.py` executes real **ModelAssistant** training, structured pruning, TFLite INT8 quantization, and `vela` NPU compilation (`--accelerator-config ethos-u55-64`). The resulting `*_vela.tflite` is flashed to Grove Vision AI V2 via **XMODEM-1K**.
 
 ---
 
@@ -158,7 +157,7 @@ flowchart LR
 | **Visual Editors** | `@xyflow/react` v13 (Node Graph), `@monaco-editor/react` (C++17 Light Theme) |
 | **Hardware Protocols** | WebSerial API, `esptool-js`, custom XMODEM-1K flasher, SSCMA AT Protocol (`AT+INVOKE`, `AT+TSCORE`, `AT+TIOU`) |
 | **Backend Server** | Node.js 22, Express 4, Server-Sent Events (SSE), `tsx`, Vite 8 |
-| **Database & Storage** | PostgreSQL (`pg` + Drizzle ORM), RustFS (`@aws-sdk/client-s3`) with local `.data/` fallback |
+| **Database & Storage** | SQLite (`better-sqlite3` + Drizzle ORM), RustFS S3 (`@aws-sdk/client-s3`) |
 | **Edge ML & Firmware** | Seeed-Studio/ModelAssistant (SSCMA), PyTorch, TensorFlow Lite INT8, `ethos-u-vela`, `arduino-cli` |
 | **Optional AI Helper** | Google Gemini (`@google/genai`) server-side proxy |
 
@@ -183,7 +182,7 @@ flowchart LR
    ```bash
    cp .env.example .env
    ```
-   Update `.env` with your PostgreSQL connection (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_SSL`), RustFS credentials (`RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET`), and optional `GEMINI_API_KEY`. When `DB_HOST` or `RUSTFS_ENDPOINT` are left empty, the server automatically falls back to local `.data/` JSON/object storage.
+   Update `.env` with `SQLITE_DB_PATH` (defaults to `./.data/studio.db`), RustFS S3 credentials (`RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET`), and optional `GEMINI_API_KEY`. File upload, build artifact, and training storage endpoints require RustFS S3 to be configured and return HTTP `503` otherwise.
 
 3. **Run in Development Mode**:
    ```bash
@@ -209,7 +208,7 @@ flowchart LR
 WebSerial (`navigator.serial`) requires an HTTPS origin when accessed remotely. The included [`Grove_Vision_Studio_Colab_Runtime.ipynb`](Grove_Vision_Studio_Colab_Runtime.ipynb) notebook provisions everything inside a free Google Colab T4 GPU runtime:
 
 1. Click **Open in Colab** above (or upload/clone this repository into Google Colab and select **Runtime -> Change runtime type -> T4 GPU**).
-2. Open **`Grove_Vision_Studio_Colab_Runtime.ipynb`** and set your `NGROK_AUTHTOKEN` (plus optional `DB_*`, `RUSTFS_*`, and `GEMINI_API_KEY` values).
+2. Open **`Grove_Vision_Studio_Colab_Runtime.ipynb`** and set your `NGROK_AUTHTOKEN` (plus optional `SQLITE_DB_PATH`, `RUSTFS_*`, and `GEMINI_API_KEY` values).
 3. Run the notebook cells sequentially:
    - Installs **Node.js 22 LTS** and runs `NPM_CONFIG_PRODUCTION=false npm install --include=dev --legacy-peer-deps`
    - Installs **`arduino-cli`**, the `esp32:esp32` board core, `ArduinoJson`, and **`Seeed Arduino SSCMA`** (with XIAO ESP32S3 smoke compile)

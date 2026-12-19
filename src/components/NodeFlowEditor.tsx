@@ -468,7 +468,7 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
         </aside>
       )}
 
-      {/* React Flow Dot-Grid Canvas */}
+      {/* React Flow Grid-Line Canvas */}
       <div className="relative flex-1 min-w-0 min-h-0 h-full bg-white overflow-hidden">
         {/* Top Overlay Bar inside Canvas */}
         <div className="absolute top-2.5 left-3 right-3 z-10 flex items-center justify-between gap-2 pointer-events-none">
@@ -545,12 +545,12 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
               signature={`${graph.nodes.map((n) => n.id).join(',')}|${showLibrary}`}
             />
             <Background
-              id="grove-canvas-dots"
+              id="grove-canvas-grid"
               bgColor="#FFFFFF"
-              variant={BackgroundVariant.Dots}
-              gap={18}
-              size={1.3}
-              color="#CBD5E1"
+              variant={BackgroundVariant.Lines}
+              gap={24}
+              lineWidth={1}
+              color="#E2E8F0"
             />
             <Controls className="!bg-white !border !border-[#E1DFDD] !shadow-xs" />
           </ReactFlow>

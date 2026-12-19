@@ -232,7 +232,7 @@ export interface SscmaInferencePayload {
 }
 
 export interface EnvironmentCapabilities {
-  postgresConnected: boolean;
+  sqliteConnected: boolean;
   rustfsConfigured: boolean;
   arduinoCliAvailable: boolean;
   colabGpuAvailable: boolean;

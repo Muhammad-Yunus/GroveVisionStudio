@@ -2,6 +2,11 @@ import React, { useMemo, useState } from 'react';
 import { FlipHorizontal2, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
 import type { HardwareConfig, SerializedGraph } from '../types/studio';
 
+const OV5647_FRONT_IMG = '/assets/aistudio/IMG_29e6fd52-9fd9-4c39-a6ad-04fb082b654d_feffd882.jpg';
+const OV5647_BACK_IMG = '/assets/aistudio/S244422c78f024597aff16646c07be39aG.jpg_480x480q75.jpg__2ac304c5.webp';
+const GROVE_VISION_V2_IMG = '/assets/aistudio/IMG_ec2f7f94-fc7e-4214-98ab-4caba4645875_a6f7137b.jpg';
+const XIAO_ESP32S3_IMG = '/assets/aistudio/IMG_10fd9cc2-3d14-41a8-bef3-08e005b7a1f4_a3cd2d4a.jpg';
+
 interface DeviceDigitalTwinProps {
   config: HardwareConfig;
   graph?: SerializedGraph;
@@ -24,11 +29,6 @@ interface PinDef {
   activeWhen?: 'uart' | 'i2c' | 'always';
   description: string;
 }
-
-const IMG_CAMERA_OV5647_FRONT = '/assets/aistudio/IMG_29e6fd52-9fd9-4c39-a6ad-04fb082b654d_feffd882.jpg';
-const IMG_CAMERA_OV5647_BACK = '/assets/aistudio/S244422c78f024597aff16646c07be39aG.jpg_480x480q75.jpg__2ac304c5.webp';
-const IMG_GROVE_VISION_V2 = '/assets/aistudio/IMG_ec2f7f94-fc7e-4214-98ab-4caba4645875_a6f7137b.jpg';
-const IMG_XIAO_ESP32S3 = '/assets/aistudio/IMG_10fd9cc2-3d14-41a8-bef3-08e005b7a1f4_a3cd2d4a.jpg';
 
 // Verified physical pinout with USB-C facing DOWN (camera + straight white FPC ribbon at TOP):
 // Looking at Back View (XIAO ESP32S3 mounted on Grove V2 back headers, USB-C DOWN):
@@ -204,7 +204,6 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
   graph,
   selectedPin,
   onSelectPin,
-  onToggleTransport,
 }) => {
   const [side, setSide] = useState<'front' | 'back'>('back');
   const [zoom, setZoom] = useState(1);
@@ -266,10 +265,11 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
   const activePinRoles = activePinInfo?.gpio ? gpioUsageMap.get(activePinInfo.gpio) : undefined;
 
   // Canvas viewBox: 0 0 360 465
-  // OV5647 camera sits at top (Y: 10..114) with straight white FPC ribbon entering top CSI (Y: 178)
-  // Grove Vision AI V2 sits Y: 178..417 with USB-C facing DOWN (tip Y: ~428)
-  // 2x7 Header pins span Y: 303.5..400.7 (step 16.2px)
-  const getPinY = (idx: number) => 303.5 + idx * 16.2;
+  // Real-world proportional assembly matching reference screenshots:
+  // - OV5647 camera (~114px wide, matching Grove V2 120px width) + ~62px visible blue/white FPC ribbon
+  // - Grove Vision AI V2 spans Y ~ 178..421 (scale 0.76 of 500x500 sheet)
+  // - 2x7 Header pins span Y: 309..394.2 (step 14.2px), aligned dead-center on Front & Back pads
+  const getPinY = (idx: number) => 309 + idx * 14.2;
 
   const getVisualSide = (pin: PinDef): 'left' | 'right' => {
     if (side === 'back') return pin.backSide;
@@ -335,14 +335,6 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
               ? 'Front · HX6538 · Top CSI · USB-C ↓'
               : 'Back · XIAO ESP32S3 Mounted · USB-C ↓'}
           </span>
-          <button
-            type="button"
-            onClick={onToggleTransport}
-            className="px-1.5 py-0.5 rounded border border-[#C7E0F4] bg-[#EFF6FC] text-[#005A9E] font-mono-tabular font-semibold hover:bg-[#DEECF9]"
-            title="Click to switch UART / I2C transport"
-          >
-            {config.transport === 'uart' ? `UART ${config.baudRate}` : 'I2C 400kHz'}
-          </button>
         </div>
 
         <div
@@ -356,59 +348,58 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
             aria-label={`Grove Vision AI Module V2 ${side} hardware assembly with OV5647 camera and XIAO ESP32S3`}
           >
             <defs>
-              {/* Trim camera + straight white FPC ribbon cleanly at top CSI slot (Front) or behind top PCB edge (Back) */}
-              <clipPath id="clipCamAssembly">
-                <rect x="0" y="0" width="360" height={side === 'front' ? 187 : 179} />
+              {/* Clips OV5647 FPC ribbon safely behind the opaque Grove Vision V2 PCB backing (prevents bottom overhang, zero seam gap) */}
+              <clipPath id="ov5647TopClip">
+                <rect x="65" y="0" width="230" height="186" />
               </clipPath>
-
-              {/* Left half of Grove V2 photo (Front PCB) */}
-              <clipPath id="clipGroveFront">
-                <rect x="68" y="80" width="174" height="340" />
+              {/* Tightly clips Front (y<=309.5) & Back (y<=311.0) PCB silhouettes inside scaled 380x380 sheet so ZERO white JPEG margin sits over the FPC ribbon in Chromium/Safari */}
+              <clipPath id="groveFrontHalfClip">
+                <rect x="60" y="58" width="116" height="251.5" rx="7" />
               </clipPath>
-
-              {/* Right half of Grove V2 photo (Back PCB) */}
-              <clipPath id="clipGroveBack">
-                <rect x="256" y="76" width="179" height="346" />
+              <clipPath id="groveBackHalfClip">
+                <rect x="200" y="58" width="120" height="253" rx="7" />
               </clipPath>
-
-              {/* Clean silhouette clip for mounted XIAO ESP32S3 so silver RF shield stays crisp & opaque */}
-              <clipPath id="clipXiaoBoard">
-                <rect x="65" y="48" width="241" height="305" rx="26" />
-                <rect x="124" y="40" width="124" height="65" rx="8" />
+              {/* Tight opaque silhouette clip for XIAO ESP32S3 PCB + USB-C shell (scaled 166x166) */}
+              <clipPath id="xiaoOpaqueClip">
+                <rect x="29.5" y="31.2" width="103.5" height="122.8" rx="9" />
+                <rect x="57.5" y="19.0" width="51.9" height="20.0" rx="2" />
               </clipPath>
             </defs>
 
-            {/* ================= OV5647 CAMERA + STRAIGHT WHITE FPC RIBBON AT TOP ================= */}
-            <g id="ov5647-top-assembly" clipPath="url(#clipCamAssembly)">
+            {/* ================= OV5647 CAMERA + FULL MIPI CSI-2 FPC RIBBON AT TOP ================= */}
+            <g clipPath="url(#ov5647TopClip)">
               {side === 'front' ? (
-                <g transform="translate(180, 10) scale(0.31) translate(-398, -57)">
+                <>
                   <image
-                    href={IMG_CAMERA_OV5647_FRONT}
-                    x="0"
-                    y="0"
-                    width="800"
-                    height="800"
+                    href={OV5647_FRONT_IMG}
+                    x="46.5"
+                    y="8"
+                    width="268"
+                    height="268"
+                    preserveAspectRatio="xMidYMid meet"
                     style={{ mixBlendMode: 'multiply' }}
                   />
-                </g>
+                  {/* Subtle hairline edges so the white FPC ribbon borders stay clearly legible on white canvas */}
+                  <line x1="143.5" y1="142" x2="143.5" y2="184" stroke="#D2D0CE" strokeWidth="0.7" />
+                  <line x1="216.5" y1="142" x2="216.5" y2="184" stroke="#D2D0CE" strokeWidth="0.7" />
+                </>
               ) : (
-                <g transform="translate(180, 13) scale(0.415) translate(-246, -77)">
-                  <image
-                    href={IMG_CAMERA_OV5647_BACK}
-                    x="0"
-                    y="0"
-                    width="480"
-                    height="480"
-                    style={{ mixBlendMode: 'multiply' }}
-                  />
-                </g>
+                <image
+                  href={OV5647_BACK_IMG}
+                  x="74.0"
+                  y="-8"
+                  width="210"
+                  height="210"
+                  preserveAspectRatio="xMidYMid meet"
+                  style={{ mixBlendMode: 'multiply' }}
+                />
               )}
             </g>
 
             {/* Subtle top annotation for OV5647 */}
             <text
-              x="244"
-              y="52"
+              x="255"
+              y="80"
               fontSize="7"
               fill="#605E5C"
               fontFamily="JetBrains Mono, monospace"
@@ -416,8 +407,8 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
               OV5647
             </text>
             <text
-              x="244"
-              y="62"
+              x="255"
+              y="90"
               fontSize="6.2"
               fill="#8A8886"
               fontFamily="JetBrains Mono, monospace"
@@ -425,34 +416,35 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
               MIPI CSI-2
             </text>
             <line
-              x1="231"
-              y1="54"
-              x2="241"
-              y2="54"
+              x1="241"
+              y1="82"
+              x2="251"
+              y2="82"
               stroke="#C8C6C4"
               strokeWidth="0.9"
             />
 
-            {/* ================= GROVE VISION AI V2 BOARD (USB-C FACING DOWN) ================= */}
+            {/* ================= GROVE VISION AI V2 BOARD (REAL PHOTO, USB-C DOWN) ================= */}
             {side === 'front' ? (
               <g id="grove-vision-front-photo">
-                <g transform="translate(180, 178) scale(0.78) rotate(180) translate(-154.5, -407)">
-                  <image
-                    href={IMG_GROVE_VISION_V2}
-                    x="0"
-                    y="0"
-                    width="500"
-                    height="500"
-                    clipPath="url(#clipGroveFront)"
-                    style={{ mixBlendMode: 'multiply' }}
-                  />
+                <g transform="translate(180, 299.5) rotate(180) translate(-117.4, -190.0)">
+                  <g clipPath="url(#groveFrontHalfClip)">
+                    <image
+                      href={GROVE_VISION_V2_IMG}
+                      x="0"
+                      y="0"
+                      width="380"
+                      height="380"
+                      preserveAspectRatio="xMidYMid meet"
+                    />
+                  </g>
                 </g>
 
-                {/* Interactive transparent pin hotspots aligned to Front gold pads */}
+                {/* Interactive hotspots aligned to Front PCB header pads */}
                 {HEADER_PINS.map((pin) => {
                   const y = getPinY(pin.index);
                   const visSide = getVisualSide(pin);
-                  const x = visSide === 'left' ? 130.5 : 229.5;
+                  const x = visSide === 'left' ? 131 : 229;
                   const isSel = selectedPin === pin.id;
                   return (
                     <g
@@ -463,10 +455,10 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
                       <circle
                         cx={x}
                         cy={y}
-                        r={isSel ? 5.2 : 4.2}
-                        fill={isSel ? 'rgba(0,120,212,0.35)' : 'transparent'}
+                        r={isSel ? 6.2 : 5}
+                        fill={isSel ? 'rgba(0,120,212,0.32)' : 'transparent'}
                         stroke={isSel ? '#0078D4' : 'transparent'}
-                        strokeWidth="1.4"
+                        strokeWidth="1.5"
                       />
                     </g>
                   );
@@ -474,36 +466,39 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
               </g>
             ) : (
               <g id="grove-vision-back-photo-with-xiao">
-                {/* Base Grove Vision AI V2 Back PCB (microSD + Grove logo top half, 2x7 header + JST + USB-C down) */}
-                <g transform="translate(180, 178) scale(0.78) rotate(180) translate(-343.5, -409)">
-                  <image
-                    href={IMG_GROVE_VISION_V2}
-                    x="0"
-                    y="0"
-                    width="500"
-                    height="500"
-                    clipPath="url(#clipGroveBack)"
-                    style={{ mixBlendMode: 'multiply' }}
-                  />
+                {/* Base Grove Vision AI V2 Back Photo (right half rotated 180° so USB-C points down) */}
+                <g transform="translate(180, 299.5) rotate(180) translate(-260.7, -188.9)">
+                  <g clipPath="url(#groveBackHalfClip)">
+                    <image
+                      href={GROVE_VISION_V2_IMG}
+                      x="0"
+                      y="0"
+                      width="380"
+                      height="380"
+                      preserveAspectRatio="xMidYMid meet"
+                    />
+                  </g>
                 </g>
 
-                {/* Mounted XIAO ESP32S3 over Back 2x7 Female Headers (USB-C pointing DOWN) */}
-                <g transform="translate(180, 352) scale(0.465) rotate(180) translate(-185, -211)">
-                  <image
-                    href={IMG_XIAO_ESP32S3}
-                    x="0"
-                    y="0"
-                    width="379"
-                    height="379"
-                    clipPath="url(#clipXiaoBoard)"
-                  />
+                {/* Mounted Seeed Studio XIAO ESP32S3 Photo (opaque silhouette over Back 2x7 Headers, USB-C down) */}
+                <g transform="translate(180, 359) rotate(180) translate(-81.2, -87.0)">
+                  <g clipPath="url(#xiaoOpaqueClip)">
+                    <image
+                      href={XIAO_ESP32S3_IMG}
+                      x="0"
+                      y="0"
+                      width="166"
+                      height="166"
+                      preserveAspectRatio="xMidYMid meet"
+                    />
+                  </g>
                 </g>
 
-                {/* Interactive hotspots on XIAO 14 castellated pads */}
+                {/* Interactive hotspots aligned to XIAO 14 castellated gold pads */}
                 {HEADER_PINS.map((pin) => {
                   const y = getPinY(pin.index);
                   const visSide = getVisualSide(pin);
-                  const x = visSide === 'left' ? 129.8 : 230.2;
+                  const x = visSide === 'left' ? 129 : 231;
                   const isSel = selectedPin === pin.id;
                   return (
                     <g
@@ -514,10 +509,10 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
                       <circle
                         cx={x}
                         cy={y}
-                        r={isSel ? 5.2 : 4.2}
-                        fill={isSel ? 'rgba(0,120,212,0.35)' : 'transparent'}
+                        r={isSel ? 6.2 : 5}
+                        fill={isSel ? 'rgba(0,120,212,0.32)' : 'transparent'}
                         stroke={isSel ? '#0078D4' : 'transparent'}
-                        strokeWidth="1.4"
+                        strokeWidth="1.5"
                       />
                     </g>
                   );
@@ -528,7 +523,7 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
             {/* USB-C Down Label */}
             <text
               x="180"
-              y="445"
+              y="448"
               textAnchor="middle"
               fontSize="7.2"
               fill="#605E5C"
@@ -548,7 +543,14 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
               const badgeHeight = 13;
               const badgeX = visSide === 'left' ? 6 : 360 - badgeWidth - 6;
               const lineStartX = visSide === 'left' ? badgeX + badgeWidth : badgeX;
-              const padX = visSide === 'left' ? 127 : 233;
+              const padX =
+                side === 'back'
+                  ? visSide === 'left'
+                    ? 129
+                    : 231
+                  : visSide === 'left'
+                    ? 131
+                    : 229;
 
               return (
                 <g

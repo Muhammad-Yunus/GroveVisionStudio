@@ -322,13 +322,8 @@ if not {str(augment_mosaic)}:
     return derived_cfg
 
 
-def apply_l1_weight_pruning(ckpt_path: Path, sparsity: float, out_path: Path) -> float:
-    """Apply real PyTorch magnitude L1 pruning to 4D Conv2d weights in the trained checkpoint
-    before post-pruning fine-tune recovery & INT8 TFLite export."""
+def _prune_conv2d_state_dict(state_dict: dict, sparsity: float) -> tuple[int, int]:
     import torch
-
-    ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-    state_dict = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
 
     total_elems = 0
     zero_elems = 0
@@ -343,12 +338,26 @@ def apply_l1_weight_pruning(ckpt_path: Path, sparsity: float, out_path: Path) ->
                 state_dict[key] = pruned
                 zero_elems += int((pruned == 0).sum().item())
             total_elems += tensor.numel()
+    return zero_elems, total_elems
 
-    if isinstance(ckpt, dict) and "state_dict" in ckpt:
-        ckpt["state_dict"] = state_dict
+
+def apply_l1_weight_pruning(ckpt_path: Path, sparsity: float, out_path: Path) -> float:
+    """Apply real PyTorch magnitude L1 pruning to 4D Conv2d weights in both state_dict
+    and ema_state_dict (when EMAHook is active, e.g. Swift-YOLO) before recovery & INT8 export."""
+    import torch
+
+    sparsity = max(0.0, min(0.95, float(sparsity)))
+    ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    if isinstance(ckpt, dict) and "state_dict" in ckpt and isinstance(ckpt["state_dict"], dict):
+        zero_elems, total_elems = _prune_conv2d_state_dict(ckpt["state_dict"], sparsity)
+        if isinstance(ckpt.get("ema_state_dict"), dict):
+            _prune_conv2d_state_dict(ckpt["ema_state_dict"], sparsity)
+        torch.save(ckpt, str(out_path))
+    elif isinstance(ckpt, dict):
+        zero_elems, total_elems = _prune_conv2d_state_dict(ckpt, sparsity)
         torch.save(ckpt, str(out_path))
     else:
-        torch.save(state_dict, str(out_path))
+        raise RuntimeError(f"Unsupported checkpoint payload type in {ckpt_path.name}: {type(ckpt).__name__}")
 
     return round((zero_elems / total_elems) * 100.0, 2) if total_elems > 0 else 0.0
 
@@ -476,9 +485,9 @@ def main():
             raise RuntimeError(f"ModelAssistant tools/train.py exited with status {train_rc}.")
 
         checkpoints = (
-            sorted(output_dir.glob("best_*.pth"))
-            or sorted(output_dir.glob("epoch_*.pth"))
-            or sorted(output_dir.glob("*.pth"))
+            sorted(output_dir.glob("best_*.pth"), key=lambda p: p.stat().st_mtime)
+            or sorted(output_dir.glob("epoch_*.pth"), key=lambda p: p.stat().st_mtime)
+            or sorted(output_dir.glob("*.pth"), key=lambda p: p.stat().st_mtime)
         )
         if not checkpoints:
             raise RuntimeError("No PyTorch checkpoint (.pth) produced by ModelAssistant training.")
@@ -519,9 +528,9 @@ def main():
             rec_rc, _ = stream_subprocess(rec_cmd, sscma_dir)
             if rec_rc == 0:
                 rec_ckpts = (
-                    sorted(recovery_dir.glob("best_*.pth"))
-                    or sorted(recovery_dir.glob("epoch_*.pth"))
-                    or sorted(recovery_dir.glob("*.pth"))
+                    sorted(recovery_dir.glob("best_*.pth"), key=lambda p: p.stat().st_mtime)
+                    or sorted(recovery_dir.glob("epoch_*.pth"), key=lambda p: p.stat().st_mtime)
+                    or sorted(recovery_dir.glob("*.pth"), key=lambda p: p.stat().st_mtime)
                 )
                 if rec_ckpts:
                     recovered_re_pruned = output_dir / "best_pruned_recovered.pth"
@@ -563,7 +572,7 @@ def main():
             if exp_rc != 0:
                 raise RuntimeError(f"ModelAssistant tools/export.py (--format onnx) failed with exit code {exp_rc}.")
 
-            onnx_files = sorted(output_dir.glob("*.onnx"))
+            onnx_files = sorted(output_dir.glob("*.onnx"), key=lambda p: p.stat().st_mtime)
             if not onnx_files:
                 raise RuntimeError("ModelAssistant tools/export.py produced no .onnx file.")
             onnx_path = onnx_files[-1]
@@ -577,7 +586,14 @@ def main():
                 output_signaturedefs=True,
                 verbosity="warn",
             )
-            tflites = [p for p in sorted(output_dir.rglob("*.tflite")) if "_vela" not in p.name and "int8" not in p.name]
+            float32_tflites = [
+                p for p in sorted(output_dir.rglob("*.tflite"), key=lambda p: p.stat().st_mtime)
+                if "float32" in p.name and "_vela" not in p.name
+            ]
+            tflites = float32_tflites or [
+                p for p in sorted(output_dir.rglob("*.tflite"), key=lambda p: p.stat().st_mtime)
+                if "_vela" not in p.name and "int8" not in p.name
+            ]
             if not tflites:
                 raise RuntimeError("Float32 TFLite conversion produced no .tflite file.")
             final_model = tflites[-1]
@@ -619,6 +635,11 @@ def main():
             str(output_dir),
         ]
         exp_rc, exp_lines = stream_subprocess(export_cmd, sscma_dir)
+        if calib_cache.exists():
+            try:
+                calib_cache.unlink()
+            except Exception:
+                pass
         combined_out = "\n".join(exp_lines)
         if exp_rc != 0:
             raise RuntimeError(f"ModelAssistant tools/export.py (--format vela) failed with exit code {exp_rc}.")
@@ -642,7 +663,7 @@ def main():
                 latency_ms = round(1000.0 / float(fps_match.group(1)), 2)
 
         # tools/export.py writes *_int8_vela.tflite next to checkpoint (output_dir or recovery_dir)
-        vela_tflites = sorted(output_dir.rglob("*_vela.tflite"))
+        vela_tflites = sorted(output_dir.rglob("*_vela.tflite"), key=lambda p: p.stat().st_mtime)
         if not vela_tflites:
             raise RuntimeError("Ethos-U Vela compiler did not emit a *_vela.tflite binary.")
         final_model = vela_tflites[-1]

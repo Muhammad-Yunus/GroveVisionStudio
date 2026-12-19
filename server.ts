@@ -9,7 +9,7 @@ import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import {
   initDatabase,
-  isPostgresConnected,
+  isSqliteConnected,
   listProjects,
   getProject,
   upsertProject,
@@ -30,6 +30,7 @@ import {
 import {
   initStorage,
   isRustFsConfigured,
+  StorageUnavailableError,
   putObject,
   getObject,
   deleteObject,
@@ -133,7 +134,7 @@ function getCapabilities(): EnvironmentCapabilities {
   const sscmaDir = process.env.SSCMA_DIR || '/content/ModelAssistant';
   const gpu = detectGpu();
   return {
-    postgresConnected: isPostgresConnected(),
+    sqliteConnected: isSqliteConnected(),
     rustfsConfigured: isRustFsConfigured(),
     arduinoCliAvailable: resolveArduinoCli() !== null,
     colabGpuAvailable: gpu.available,
@@ -147,6 +148,32 @@ function getCapabilities(): EnvironmentCapabilities {
 // SSE subscriber pools + short-lived event history keyed by channel (e.g., `build:<id>` or `train:<id>`)
 const sseChannels = new Map<string, Set<Response>>();
 const sseHistory = new Map<string, Array<{ event: string; data: unknown }>>();
+
+function detectImageMime(buffer: Buffer): 'image/jpeg' | 'image/png' | 'image/webp' | null {
+  if (buffer.byteLength < 12) return null;
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
 
 function broadcastSse(channel: string, event: string, data: unknown): void {
   const hist = sseHistory.get(channel) ?? [];
@@ -163,8 +190,16 @@ function broadcastSse(channel: string, event: string, data: unknown): void {
   const clients = sseChannels.get(channel);
   if (!clients || clients.size === 0) return;
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of clients) {
-    res.write(payload);
+  for (const res of Array.from(clients)) {
+    try {
+      if (res.writableEnded || res.destroyed) {
+        clients.delete(res);
+        continue;
+      }
+      res.write(payload);
+    } catch {
+      clients.delete(res);
+    }
   }
 }
 
@@ -211,13 +246,16 @@ async function startServer(): Promise<void> {
       sseChannels.set(channel, new Set());
     }
     sseChannels.get(channel)!.add(res);
-    res.write(`event: ready\ndata: ${JSON.stringify({ channel })}\n\n`);
-
-    const buffered = sseHistory.get(channel);
-    if (buffered && buffered.length > 0) {
-      for (const item of buffered) {
-        res.write(`event: ${item.event}\ndata: ${JSON.stringify(item.data)}\n\n`);
+    try {
+      res.write(`event: ready\ndata: ${JSON.stringify({ channel })}\n\n`);
+      const buffered = sseHistory.get(channel);
+      if (buffered && buffered.length > 0) {
+        for (const item of buffered) {
+          res.write(`event: ${item.event}\ndata: ${JSON.stringify(item.data)}\n\n`);
+        }
       }
+    } catch {
+      sseChannels.get(channel)?.delete(res);
     }
 
     req.on('close', () => {
@@ -312,6 +350,13 @@ async function startServer(): Promise<void> {
   // Upload image file (multipart) or base64 USB frame snapshot
   app.post('/api/datasets/:datasetId/samples', upload.single('image'), async (req, res) => {
     try {
+      if (!isRustFsConfigured()) {
+        res.status(503).json({
+          error:
+            'RustFS object storage is not configured. Set RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY, and RUSTFS_SECRET_KEY in .env.',
+        });
+        return;
+      }
       const datasetId = assertSafeId(req.params.datasetId, 'dataset id');
       const projectId = assertSafeId(String(req.body.projectId || ''), 'project id');
       const datasets = await listDatasetsByProject(projectId);
@@ -346,6 +391,16 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'Decoded image payload is empty' });
         return;
       }
+      if (buffer.byteLength > 15 * 1024 * 1024) {
+        res.status(413).json({ error: 'Image payload exceeds 15 MB limit' });
+        return;
+      }
+      const detectedMime = detectImageMime(buffer);
+      if (!detectedMime) {
+        res.status(400).json({ error: 'Invalid or corrupted image file (expected valid JPEG, PNG, or WebP header)' });
+        return;
+      }
+      contentType = detectedMime;
 
       let annotations: YoloBox[] = [];
       if (req.body.yoloAnnotations) {
@@ -364,23 +419,30 @@ async function startServer(): Promise<void> {
       const key = `datasets/${datasetId}/${sampleId}_${filename}`;
       await putObject(key, buffer, contentType);
 
-      const sample = await addDatasetSample({
-        id: sampleId,
-        datasetId,
-        projectId,
-        filename,
-        rustfsImageKey: key,
-        imageUrl: `/api/storage/object?key=${encodeURIComponent(key)}`,
-        width,
-        height,
-        split,
-        yoloAnnotations: annotations,
-        createdAt: new Date().toISOString(),
-      });
+      let sample;
+      try {
+        sample = await addDatasetSample({
+          id: sampleId,
+          datasetId,
+          projectId,
+          filename,
+          rustfsImageKey: key,
+          imageUrl: `/api/storage/object?key=${encodeURIComponent(key)}`,
+          width: Number.isFinite(width) && width > 0 ? Math.round(width) : 240,
+          height: Number.isFinite(height) && height > 0 ? Math.round(height) : 240,
+          split,
+          yoloAnnotations: annotations,
+          createdAt: new Date().toISOString(),
+        });
+      } catch (dbErr) {
+        await deleteObject(key).catch(() => {});
+        throw dbErr;
+      }
 
       res.json({ sample });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      const status = err instanceof StorageUnavailableError ? err.statusCode : 400;
+      res.status(status).json({ error: (err as Error).message });
     }
   });
 
@@ -452,16 +514,25 @@ async function startServer(): Promise<void> {
         return;
       }
       res.setHeader('Content-Type', item.contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'private, max-age=3600');
       res.send(item.buffer);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      const status = err instanceof StorageUnavailableError ? err.statusCode : 400;
+      res.status(status).json({ error: (err as Error).message });
     }
   });
 
   // Arduino CLI Compilation Endpoint (XIAO ESP32S3)
   app.post('/api/firmware/compile', async (req, res) => {
     try {
+      if (!isRustFsConfigured()) {
+        res.status(503).json({
+          error:
+            'RustFS object storage is not configured. Set RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY, and RUSTFS_SECRET_KEY in .env.',
+        });
+        return;
+      }
       const { projectId, sourceIno } = req.body as {
         projectId?: string;
         sourceIno?: string;
@@ -488,217 +559,229 @@ async function startServer(): Promise<void> {
 
       res.json({ buildId, channel: `build:${buildId}` });
 
-      // Run compilation asynchronously and broadcast SSE logs
       const channel = `build:${buildId}`;
-      const sketchDir = resolveInside(ARDUINO_WORK_ROOT, buildId);
-      const sketchFolder = path.join(sketchDir, 'xiao_esp32s3_sscma_server');
-      const buildOutDir = path.join(sketchDir, 'build_out');
-      fs.mkdirSync(sketchFolder, { recursive: true });
-      fs.mkdirSync(buildOutDir, { recursive: true });
-      const inoPath = path.join(sketchFolder, 'xiao_esp32s3_sscma_server.ino');
-      fs.writeFileSync(inoPath, sourceIno, 'utf8');
-
-      const arduinoCliBin = resolveArduinoCli();
       const logs: string[] = [];
       const pushLog = (line: string, level: 'info' | 'error' | 'success' = 'info') => {
         logs.push(line);
         broadcastSse(channel, 'log', { line, level });
       };
 
-      if (!arduinoCliBin) {
-        pushLog('[arduino-cli] Checking toolchain on host...', 'info');
-        pushLog(
-          '[arduino-cli] arduino-cli is not installed in this preview container.',
-          'error',
-        );
-        pushLog(
-          `[arduino-cli] Sketch written to ${inoPath}. Run colab_setup.sh on Google Colab to execute:`,
-          'info',
-        );
-        pushLog(
-          '  arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:PartitionScheme=default_8MB --output-dir build_out',
-          'info',
-        );
-        await updateFirmwareBuild(buildId, {
-          status: 'failed',
-          compilerLog: logs.join('\n'),
-        });
-        broadcastSse(channel, 'done', { status: 'failed', buildId });
-        return;
-      }
+      void (async () => {
+        const sketchDir = resolveInside(ARDUINO_WORK_ROOT, buildId);
+        const sketchFolder = path.join(sketchDir, 'xiao_esp32s3_sscma_server');
+        const buildOutDir = path.join(sketchDir, 'build_out');
+        fs.mkdirSync(sketchFolder, { recursive: true });
+        fs.mkdirSync(buildOutDir, { recursive: true });
+        const inoPath = path.join(sketchFolder, 'xiao_esp32s3_sscma_server.ino');
+        fs.writeFileSync(inoPath, sourceIno, 'utf8');
 
-      const runArduinoCompile = (fqbn: string): Promise<{ code: number | null; stderrText: string }> =>
-        new Promise((resolve) => {
-          pushLog(`[arduino-cli] Compiling sketch for board ${fqbn}...`);
-          const proc = spawn(
-            arduinoCliBin,
-            ['compile', '--fqbn', fqbn, '--output-dir', buildOutDir, sketchFolder],
-            { shell: false },
-          );
+        const arduinoCliBin = resolveArduinoCli();
 
-          let outBuf = '';
-          let errBuf = '';
-          let fullErr = '';
-          let settled = false;
-
-          const flushLines = (buf: string, level: 'info' | 'error'): string => {
-            const parts = buf.split(/\r?\n/);
-            const rest = parts.pop() ?? '';
-            for (const line of parts) {
-              if (line.trim()) pushLog(line, level);
-            }
-            return rest;
-          };
-
-          proc.stdout.on('data', (chunk: Buffer) => {
-            outBuf = flushLines(outBuf + chunk.toString('utf8'), 'info');
-          });
-          proc.stderr.on('data', (chunk: Buffer) => {
-            const str = chunk.toString('utf8');
-            fullErr += str;
-            errBuf = flushLines(errBuf + str, 'error');
-          });
-
-          proc.on('error', (spawnErr) => {
-            if (settled) return;
-            settled = true;
-            pushLog(`[arduino-cli] Failed to spawn ${arduinoCliBin}: ${spawnErr.message}`, 'error');
-            resolve({ code: -1, stderrText: spawnErr.message });
-          });
-
-          proc.on('close', (code) => {
-            if (settled) return;
-            settled = true;
-            if (outBuf.trim()) pushLog(outBuf.trim(), 'info');
-            if (errBuf.trim()) pushLog(errBuf.trim(), 'error');
-            resolve({ code, stderrText: fullErr });
-          });
-        });
-
-      let compileRes = await runArduinoCompile('esp32:esp32:XIAO_ESP32S3:PartitionScheme=default_8MB');
-      if (
-        compileRes.code !== 0 &&
-        /unknown option|partitionscheme|invalid fqbn|menu option/i.test(compileRes.stderrText)
-      ) {
-        pushLog('[arduino-cli] Retrying with default FQBN esp32:esp32:XIAO_ESP32S3...', 'info');
-        compileRes = await runArduinoCompile('esp32:esp32:XIAO_ESP32S3');
-      }
-
-      if (compileRes.code !== 0) {
-        pushLog(`[arduino-cli] Compilation failed with exit code ${compileRes.code ?? 'unknown'}`, 'error');
-        if (/platform.*not found|core.*not found|unknown fqbn/i.test(compileRes.stderrText)) {
+        if (!arduinoCliBin) {
+          pushLog('[arduino-cli] Checking toolchain on host...', 'info');
           pushLog(
-            '[arduino-cli] Hint: install ESP32 core with: arduino-cli core install esp32:esp32',
+            '[arduino-cli] arduino-cli is not installed in this preview container.',
+            'error',
+          );
+          pushLog(
+            `[arduino-cli] Sketch written to ${inoPath}. Run colab_setup.sh on Google Colab to execute:`,
             'info',
           );
-        }
-        if (/Seeed_Arduino_SSCMA\.h: No such file/i.test(compileRes.stderrText)) {
           pushLog(
-            '[arduino-cli] Hint: install library with: arduino-cli lib install "ArduinoJson" && arduino-cli lib install "Seeed Arduino SSCMA"',
+            '  arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:PartitionScheme=default_8MB --output-dir build_out',
             'info',
           );
+          await updateFirmwareBuild(buildId, {
+            status: 'failed',
+            compilerLog: logs.join('\n'),
+          });
+          broadcastSse(channel, 'done', { status: 'failed', buildId });
+          return;
         }
-        await updateFirmwareBuild(buildId, {
-          status: 'failed',
-          compilerLog: logs.join('\n'),
-        });
-        broadcastSse(channel, 'done', { status: 'failed', buildId });
-        return;
-      }
 
-      const outFiles = fs.existsSync(buildOutDir) ? fs.readdirSync(buildOutDir) : [];
-      const pickOutFile = (preferredName: string, matchFn: (name: string) => boolean): string | null => {
-        const preferredPath = path.join(buildOutDir, preferredName);
-        if (fs.existsSync(preferredPath)) return preferredPath;
-        const found = outFiles.find(matchFn);
-        return found ? path.join(buildOutDir, found) : null;
-      };
+        const runArduinoCompile = (fqbn: string): Promise<{ code: number | null; stderrText: string }> =>
+          new Promise((resolve) => {
+            pushLog(`[arduino-cli] Compiling sketch for board ${fqbn}...`);
+            const proc = spawn(
+              arduinoCliBin,
+              ['compile', '--fqbn', fqbn, '--output-dir', buildOutDir, sketchFolder],
+              { shell: false },
+            );
 
-      const bootFile = pickOutFile('xiao_esp32s3_sscma_server.ino.bootloader.bin', (n) =>
-        n.endsWith('.bootloader.bin'),
-      );
-      const partFile = pickOutFile('xiao_esp32s3_sscma_server.ino.partitions.bin', (n) =>
-        n.endsWith('.partitions.bin'),
-      );
-      const appFile = pickOutFile(
-        'xiao_esp32s3_sscma_server.ino.bin',
-        (n) =>
-          n.endsWith('.bin') &&
-          !n.endsWith('.bootloader.bin') &&
-          !n.endsWith('.partitions.bin') &&
-          !n.endsWith('.merged.bin'),
-      );
+            let outBuf = '';
+            let errBuf = '';
+            let fullErr = '';
+            let settled = false;
 
-      if (!appFile) {
+            const flushLines = (buf: string, level: 'info' | 'error'): string => {
+              const parts = buf.split(/\r?\n/);
+              const rest = parts.pop() ?? '';
+              for (const line of parts) {
+                if (line.trim()) pushLog(line, level);
+              }
+              return rest;
+            };
+
+            proc.stdout.on('data', (chunk: Buffer) => {
+              outBuf = flushLines(outBuf + chunk.toString('utf8'), 'info');
+            });
+            proc.stderr.on('data', (chunk: Buffer) => {
+              const str = chunk.toString('utf8');
+              fullErr += str;
+              errBuf = flushLines(errBuf + str, 'error');
+            });
+
+            proc.on('error', (spawnErr) => {
+              if (settled) return;
+              settled = true;
+              pushLog(`[arduino-cli] Failed to spawn ${arduinoCliBin}: ${spawnErr.message}`, 'error');
+              resolve({ code: -1, stderrText: spawnErr.message });
+            });
+
+            proc.on('close', (code) => {
+              if (settled) return;
+              settled = true;
+              if (outBuf.trim()) pushLog(outBuf.trim(), 'info');
+              if (errBuf.trim()) pushLog(errBuf.trim(), 'error');
+              resolve({ code, stderrText: fullErr });
+            });
+          });
+
+        let compileRes = await runArduinoCompile('esp32:esp32:XIAO_ESP32S3:PartitionScheme=default_8MB');
+        if (
+          compileRes.code !== 0 &&
+          /unknown option|partitionscheme|invalid fqbn|menu option/i.test(compileRes.stderrText)
+        ) {
+          pushLog('[arduino-cli] Retrying with default FQBN esp32:esp32:XIAO_ESP32S3...', 'info');
+          compileRes = await runArduinoCompile('esp32:esp32:XIAO_ESP32S3');
+        }
+
+        if (compileRes.code !== 0) {
+          pushLog(`[arduino-cli] Compilation failed with exit code ${compileRes.code ?? 'unknown'}`, 'error');
+          if (/platform.*not found|core.*not found|unknown fqbn/i.test(compileRes.stderrText)) {
+            pushLog(
+              '[arduino-cli] Hint: install ESP32 core with: arduino-cli core install esp32:esp32',
+              'info',
+            );
+          }
+          if (/Seeed_Arduino_SSCMA\.h: No such file/i.test(compileRes.stderrText)) {
+            pushLog(
+              '[arduino-cli] Hint: install library with: arduino-cli lib install "ArduinoJson" && arduino-cli lib install "Seeed Arduino SSCMA"',
+              'info',
+            );
+          }
+          await updateFirmwareBuild(buildId, {
+            status: 'failed',
+            compilerLog: logs.join('\n'),
+          });
+          broadcastSse(channel, 'done', { status: 'failed', buildId });
+          return;
+        }
+
+        const outFiles = fs.existsSync(buildOutDir) ? fs.readdirSync(buildOutDir) : [];
+        const pickOutFile = (preferredName: string, matchFn: (name: string) => boolean): string | null => {
+          const preferredPath = path.join(buildOutDir, preferredName);
+          if (fs.existsSync(preferredPath)) return preferredPath;
+          const found = outFiles.find(matchFn);
+          return found ? path.join(buildOutDir, found) : null;
+        };
+
+        const bootFile = pickOutFile('xiao_esp32s3_sscma_server.ino.bootloader.bin', (n) =>
+          n.endsWith('.bootloader.bin'),
+        );
+        const partFile = pickOutFile('xiao_esp32s3_sscma_server.ino.partitions.bin', (n) =>
+          n.endsWith('.partitions.bin'),
+        );
+        const appFile = pickOutFile(
+          'xiao_esp32s3_sscma_server.ino.bin',
+          (n) =>
+            n.endsWith('.bin') &&
+            !n.endsWith('.bootloader.bin') &&
+            !n.endsWith('.partitions.bin') &&
+            !n.endsWith('.merged.bin'),
+        );
+
+        if (!appFile) {
+          pushLog(
+            '[arduino-cli] Compilation exited 0, but no compiled .ino.bin firmware artifact was generated.',
+            'error',
+          );
+          await updateFirmwareBuild(buildId, {
+            status: 'failed',
+            compilerLog: logs.join('\n'),
+          });
+          broadcastSse(channel, 'done', { status: 'failed', buildId });
+          return;
+        }
+
+        const appBuf = fs.readFileSync(appFile);
+        if (appBuf.byteLength === 0) {
+          pushLog('[arduino-cli] Compiled sketch.ino.bin artifact is empty (0 bytes).', 'error');
+          await updateFirmwareBuild(buildId, {
+            status: 'failed',
+            compilerLog: logs.join('\n'),
+          });
+          broadcastSse(channel, 'done', { status: 'failed', buildId });
+          return;
+        }
+
+        let bootKey: string | null = null;
+        let partKey: string | null = null;
+        const appSize = appBuf.byteLength;
+
+        if (bootFile) {
+          bootKey = await putObject(
+            `firmware/${buildId}/bootloader.bin`,
+            fs.readFileSync(bootFile),
+            'application/octet-stream',
+          );
+        }
+        if (partFile) {
+          partKey = await putObject(
+            `firmware/${buildId}/partitions.bin`,
+            fs.readFileSync(partFile),
+            'application/octet-stream',
+          );
+        }
+        const appKey = await putObject(
+          `firmware/${buildId}/sketch.ino.bin`,
+          appBuf,
+          'application/octet-stream',
+        );
+
         pushLog(
-          '[arduino-cli] Compilation exited 0, but no compiled .ino.bin firmware artifact was generated.',
-          'error',
+          `[arduino-cli] Build successful! sketch.ino.bin (${appSize} bytes) stored for WebSerial esptool-js flash.`,
+          'success',
         );
+        await updateFirmwareBuild(buildId, {
+          status: 'succeeded',
+          rustfsBootloaderKey: bootKey,
+          rustfsPartitionsKey: partKey,
+          rustfsAppBinKey: appKey,
+          flashSizeBytes: appSize,
+          compilerLog: logs.join('\n'),
+        });
+        broadcastSse(channel, 'done', {
+          status: 'succeeded',
+          buildId,
+          bootloaderKey: bootKey,
+          partitionsKey: partKey,
+          appBinKey: appKey,
+          flashSizeBytes: appSize,
+        });
+      })().catch(async (asyncErr) => {
+        const msg = `[arduino-cli] Unexpected internal build error: ${(asyncErr as Error).message}`;
+        pushLog(msg, 'error');
         await updateFirmwareBuild(buildId, {
           status: 'failed',
           compilerLog: logs.join('\n'),
-        });
+        }).catch(() => {});
         broadcastSse(channel, 'done', { status: 'failed', buildId });
-        return;
-      }
-
-      const appBuf = fs.readFileSync(appFile);
-      if (appBuf.byteLength === 0) {
-        pushLog('[arduino-cli] Compiled sketch.ino.bin artifact is empty (0 bytes).', 'error');
-        await updateFirmwareBuild(buildId, {
-          status: 'failed',
-          compilerLog: logs.join('\n'),
-        });
-        broadcastSse(channel, 'done', { status: 'failed', buildId });
-        return;
-      }
-
-      let bootKey: string | null = null;
-      let partKey: string | null = null;
-      const appSize = appBuf.byteLength;
-
-      if (bootFile) {
-        bootKey = await putObject(
-          `firmware/${buildId}/bootloader.bin`,
-          fs.readFileSync(bootFile),
-          'application/octet-stream',
-        );
-      }
-      if (partFile) {
-        partKey = await putObject(
-          `firmware/${buildId}/partitions.bin`,
-          fs.readFileSync(partFile),
-          'application/octet-stream',
-        );
-      }
-      const appKey = await putObject(
-        `firmware/${buildId}/sketch.ino.bin`,
-        appBuf,
-        'application/octet-stream',
-      );
-
-      pushLog(
-        `[arduino-cli] Build successful! sketch.ino.bin (${appSize} bytes) stored for WebSerial esptool-js flash.`,
-        'success',
-      );
-      await updateFirmwareBuild(buildId, {
-        status: 'succeeded',
-        rustfsBootloaderKey: bootKey,
-        rustfsPartitionsKey: partKey,
-        rustfsAppBinKey: appKey,
-        flashSizeBytes: appSize,
-        compilerLog: logs.join('\n'),
-      });
-      broadcastSse(channel, 'done', {
-        status: 'succeeded',
-        buildId,
-        bootloaderKey: bootKey,
-        partitionsKey: partKey,
-        appBinKey: appKey,
-        flashSizeBytes: appSize,
       });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      if (!res.headersSent) {
+        res.status(400).json({ error: (err as Error).message });
+      }
     }
   });
 
@@ -729,6 +812,13 @@ async function startServer(): Promise<void> {
   // SSCMA Training & Ethos-U55 Vela Compilation
   app.post('/api/training/start', async (req, res) => {
     try {
+      if (!isRustFsConfigured()) {
+        res.status(503).json({
+          error:
+            'RustFS object storage is not configured. Set RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY, and RUSTFS_SECRET_KEY in .env.',
+        });
+        return;
+      }
       const { projectId, datasetId, modelArch, hyperparams } = req.body as {
         projectId?: string;
         datasetId?: string;
@@ -791,278 +881,290 @@ async function startServer(): Promise<void> {
       res.json({ jobId, channel: `train:${jobId}` });
 
       const channel = `train:${jobId}`;
-      const runDir = resolveInside(TRAINING_WORK_ROOT, jobId);
-      const rawImgsDir = path.join(runDir, 'raw_images');
-      fs.mkdirSync(rawImgsDir, { recursive: true });
+      const datasetSamples = dataset.samples;
+      void (async () => {
+        const runDir = resolveInside(TRAINING_WORK_ROOT, jobId);
+        const rawImgsDir = path.join(runDir, 'raw_images');
+        fs.mkdirSync(rawImgsDir, { recursive: true });
 
-      const sscmaDir = process.env.SSCMA_DIR || '/content/ModelAssistant';
-      const hasSscma = fs.existsSync(path.join(sscmaDir, 'tools', 'train.py'));
-      const hasVela = isVelaAvailable();
-      const pythonBin = resolveSscmaPython();
+        const sscmaDir = process.env.SSCMA_DIR || '/content/ModelAssistant';
+        const hasSscma = fs.existsSync(path.join(sscmaDir, 'tools', 'train.py'));
+        const hasVela = isVelaAvailable();
+        const pythonBin = resolveSscmaPython();
 
-      if (!pythonBin || !hasSscma || !hasVela) {
-        const msg =
-          '[INFO] Colab T4 GPU / Seeed-Studio/ModelAssistant / ethos-u-vela toolchain is not present on this host. ' +
-          'Run colab_setup.sh in a Google Colab T4 GPU runtime to execute live SSCMA training & Vela NPU compilation.';
-        job.logs.push(msg);
-        job.status = 'failed';
-        await updateTrainingJob(jobId, { status: 'failed', logs: job.logs });
-        broadcastSse(channel, 'log', { line: msg, level: 'error' });
-        broadcastSse(channel, 'done', { status: 'failed', jobId });
-        return;
-      }
-
-      // Materialize dataset images from RustFS/local storage for Python worker
-      const manifestSamples = [];
-      for (const s of dataset.samples) {
-        const obj = await getObject(s.rustfsImageKey);
-        if (!obj) continue;
-        const localPath = path.join(rawImgsDir, `${s.id}_${path.basename(s.filename)}`);
-        fs.writeFileSync(localPath, obj.buffer);
-        manifestSamples.push({
-          id: s.id,
-          localImagePath: localPath,
-          split: s.split,
-          yoloAnnotations: s.yoloAnnotations,
-        });
-      }
-
-      if (manifestSamples.length === 0) {
-        const msg = '[ERROR] None of the annotated sample image files could be retrieved from object storage.';
-        job.logs.push(msg);
-        job.status = 'failed';
-        await updateTrainingJob(jobId, { status: 'failed', logs: job.logs });
-        broadcastSse(channel, 'log', { line: msg, level: 'error' });
-        broadcastSse(channel, 'done', { status: 'failed', jobId });
-        return;
-      }
-
-      const manifestPath = path.join(runDir, 'manifest.json');
-      fs.writeFileSync(
-        manifestPath,
-        JSON.stringify({ classNames: dataset.classNames, samples: manifestSamples }, null, 2),
-        'utf8',
-      );
-
-      const workerScript = path.resolve(process.cwd(), 'server', 'workers', 'train_sscma.py');
-      const workerArgs = [
-        workerScript,
-        '--manifest',
-        manifestPath,
-        '--work-dir',
-        runDir,
-        '--sscma-dir',
-        sscmaDir,
-        '--arch',
-        modelArch,
-        '--epochs',
-        String(hyperparams.epochs),
-        '--batch-size',
-        String(hyperparams.batchSize),
-        '--imgsz',
-        String(hyperparams.inputSize),
-        '--lr',
-        String(hyperparams.learningRate),
-        '--prune-sparsity',
-        String(hyperparams.pruneSparsity ?? 0),
-      ];
-      if (hyperparams.int8Quantize) {
-        workerArgs.push('--int8');
-      }
-      if (hyperparams.augmentFlip === false) {
-        workerArgs.push('--no-augment-flip');
-      }
-      if (hyperparams.augmentMosaic === false) {
-        workerArgs.push('--no-augment-mosaic');
-      }
-
-      const venvBinDir = path.dirname(pythonBin);
-      const workerEnv = {
-        ...process.env,
-        PATH: venvBinDir !== '.' ? `${venvBinDir}:${process.env.PATH || ''}` : process.env.PATH,
-      };
-      const proc = spawn(pythonBin, workerArgs, { shell: false, env: workerEnv });
-
-      let stdoutBuf = '';
-      let stdoutQueue: Promise<void> = Promise.resolve();
-      let doneEmitted = false;
-
-      const handleWorkerLine = async (raw: string) => {
-        if (!raw.trim()) return;
-        let evt: {
-          event: string;
-          message?: string;
-          epoch?: number;
-          loss?: number | null;
-          boxLoss?: number | null;
-          clsLoss?: number | null;
-          map50?: number | null;
-          map5095?: number | null;
-          status?: TrainingJobRecord['status'];
-          velaTflitePath?: string;
-          sramKb?: number | null;
-          latencyMs?: number | null;
-          modelSizeKb?: number;
-          velaOptimized?: boolean;
-        } | null = null;
-
-        try {
-          evt = JSON.parse(raw);
-        } catch {
-          job.logs.push(raw);
-          broadcastSse(channel, 'log', { line: raw, level: 'info' });
+        if (!pythonBin || !hasSscma || !hasVela) {
+          const msg =
+            '[INFO] Colab T4 GPU / Seeed-Studio/ModelAssistant / ethos-u-vela toolchain is not present on this host. ' +
+            'Run colab_setup.sh in a Google Colab T4 GPU runtime to execute live SSCMA training & Vela NPU compilation.';
+          job.logs.push(msg);
+          job.status = 'failed';
+          await updateTrainingJob(jobId, { status: 'failed', logs: job.logs });
+          broadcastSse(channel, 'log', { line: msg, level: 'error' });
+          broadcastSse(channel, 'done', { status: 'failed', jobId });
           return;
         }
 
-        if (!evt || typeof evt.event !== 'string') return;
+        // Materialize dataset images from RustFS/local storage for Python worker
+        const manifestSamples = [];
+        for (const s of datasetSamples) {
+          const obj = await getObject(s.rustfsImageKey);
+          if (!obj) continue;
+          const localPath = path.join(rawImgsDir, `${s.id}_${path.basename(s.filename)}`);
+          fs.writeFileSync(localPath, obj.buffer);
+          manifestSamples.push({
+            id: s.id,
+            localImagePath: localPath,
+            split: s.split,
+            yoloAnnotations: s.yoloAnnotations,
+          });
+        }
 
-        if (evt.event === 'log' && evt.message) {
-          job.logs.push(evt.message);
-          broadcastSse(channel, 'log', { line: evt.message, level: 'info' });
-        } else if (evt.event === 'metric') {
-          const ep = evt.epoch ?? job.currentEpoch;
-          job.currentEpoch = ep;
-          const loss = evt.loss ?? job.metrics.latestLoss;
-          const map50 = evt.map50 ?? job.metrics.latestMap50;
-          job.metrics.latestLoss = loss;
-          job.metrics.latestMap50 = map50;
-          job.metrics.history.push({
-            epoch: ep,
-            loss,
-            boxLoss: evt.boxLoss ?? null,
-            clsLoss: evt.clsLoss ?? null,
-            map50,
-            map5095: evt.map5095 ?? null,
-          });
-          broadcastSse(channel, 'metric', {
-            epoch: ep,
-            metrics: job.metrics,
-          });
-          await updateTrainingJob(jobId, {
-            currentEpoch: ep,
-            metrics: job.metrics,
-            logs: job.logs.slice(-200),
-          });
-        } else if (evt.event === 'status' && evt.status) {
-          job.status = evt.status;
-          broadcastSse(channel, 'status', { status: evt.status });
-          await updateTrainingJob(jobId, { status: evt.status });
-        } else if (evt.event === 'completed' && evt.velaTflitePath) {
+        if (manifestSamples.length === 0) {
+          const msg = '[ERROR] None of the annotated sample image files could be retrieved from object storage.';
+          job.logs.push(msg);
+          job.status = 'failed';
+          await updateTrainingJob(jobId, { status: 'failed', logs: job.logs });
+          broadcastSse(channel, 'log', { line: msg, level: 'error' });
+          broadcastSse(channel, 'done', { status: 'failed', jobId });
+          return;
+        }
+
+        const manifestPath = path.join(runDir, 'manifest.json');
+        fs.writeFileSync(
+          manifestPath,
+          JSON.stringify({ classNames: dataset.classNames, samples: manifestSamples }, null, 2),
+          'utf8',
+        );
+
+        const workerScript = path.resolve(process.cwd(), 'server', 'workers', 'train_sscma.py');
+        const workerArgs = [
+          workerScript,
+          '--manifest',
+          manifestPath,
+          '--work-dir',
+          runDir,
+          '--sscma-dir',
+          sscmaDir,
+          '--arch',
+          modelArch,
+          '--epochs',
+          String(hyperparams.epochs),
+          '--batch-size',
+          String(hyperparams.batchSize),
+          '--imgsz',
+          String(hyperparams.inputSize),
+          '--lr',
+          String(hyperparams.learningRate),
+          '--prune-sparsity',
+          String(hyperparams.pruneSparsity ?? 0),
+        ];
+        if (hyperparams.int8Quantize) {
+          workerArgs.push('--int8');
+        }
+        if (hyperparams.augmentFlip === false) {
+          workerArgs.push('--no-augment-flip');
+        }
+        if (hyperparams.augmentMosaic === false) {
+          workerArgs.push('--no-augment-mosaic');
+        }
+
+        const venvBinDir = path.dirname(pythonBin);
+        const workerEnv = {
+          ...process.env,
+          PATH: venvBinDir !== '.' ? `${venvBinDir}:${process.env.PATH || ''}` : process.env.PATH,
+        };
+        const proc = spawn(pythonBin, workerArgs, { shell: false, env: workerEnv });
+
+        let stdoutBuf = '';
+        let stdoutQueue: Promise<void> = Promise.resolve();
+        let doneEmitted = false;
+
+        const handleWorkerLine = async (raw: string) => {
+          if (!raw.trim()) return;
+          let evt: {
+            event: string;
+            message?: string;
+            epoch?: number;
+            loss?: number | null;
+            boxLoss?: number | null;
+            clsLoss?: number | null;
+            map50?: number | null;
+            map5095?: number | null;
+            status?: TrainingJobRecord['status'];
+            velaTflitePath?: string;
+            sramKb?: number | null;
+            latencyMs?: number | null;
+            modelSizeKb?: number;
+            velaOptimized?: boolean;
+          } | null = null;
+
           try {
-            const buf = fs.readFileSync(evt.velaTflitePath);
-            const isVela = evt.velaOptimized ?? true;
-            const modelKey = `models/${jobId}/${isVela ? 'model_int8_vela.tflite' : 'model_float32.tflite'}`;
-            await putObject(modelKey, buf, 'application/octet-stream');
-            job.status = 'completed';
-            job.rustfsTfliteVelaKey = modelKey;
-            job.metrics.npuSramKb = evt.sramKb ?? 0;
-            job.metrics.modelSizeKb = evt.modelSizeKb ?? Math.round(buf.byteLength / 1024);
-            job.metrics.estimatedLatencyMs = evt.latencyMs ?? 0;
-            job.metrics.velaOptimized = isVela;
+            evt = JSON.parse(raw);
+          } catch {
+            job.logs.push(raw);
+            broadcastSse(channel, 'log', { line: raw, level: 'info' });
+            return;
+          }
+
+          if (!evt || typeof evt.event !== 'string') return;
+
+          if (evt.event === 'log' && evt.message) {
+            job.logs.push(evt.message);
+            broadcastSse(channel, 'log', { line: evt.message, level: 'info' });
+          } else if (evt.event === 'metric') {
+            const ep = evt.epoch ?? job.currentEpoch;
+            job.currentEpoch = ep;
+            const loss = evt.loss ?? job.metrics.latestLoss;
+            const map50 = evt.map50 ?? job.metrics.latestMap50;
+            job.metrics.latestLoss = loss;
+            job.metrics.latestMap50 = map50;
+            job.metrics.history.push({
+              epoch: ep,
+              loss,
+              boxLoss: evt.boxLoss ?? null,
+              clsLoss: evt.clsLoss ?? null,
+              map50,
+              map5095: evt.map5095 ?? null,
+            });
+            broadcastSse(channel, 'metric', {
+              epoch: ep,
+              metrics: job.metrics,
+            });
             await updateTrainingJob(jobId, {
-              status: 'completed',
-              rustfsTfliteVelaKey: modelKey,
+              currentEpoch: ep,
               metrics: job.metrics,
               logs: job.logs.slice(-200),
             });
-            doneEmitted = true;
-            broadcastSse(channel, 'done', {
-              status: 'completed',
-              jobId,
-              modelKey,
-              metrics: job.metrics,
-            });
-          } catch (artifactErr) {
-            const msg = `[ERROR] Failed to persist trained model artifact (${evt.velaTflitePath}): ${(artifactErr as Error).message}`;
-            job.logs.push(msg);
-            job.status = 'failed';
-            broadcastSse(channel, 'log', { line: msg, level: 'error' });
-          }
-        } else if (evt.event === 'error' && evt.message) {
-          const msg = `[ERROR] ${evt.message}`;
-          job.logs.push(msg);
-          broadcastSse(channel, 'log', { line: msg, level: 'error' });
-        }
-      };
-
-      const enqueueLines = (lines: string[]) => {
-        stdoutQueue = stdoutQueue
-          .then(async () => {
-            for (const line of lines) {
-              await handleWorkerLine(line);
+          } else if (evt.event === 'status' && evt.status) {
+            job.status = evt.status;
+            broadcastSse(channel, 'status', { status: evt.status });
+            await updateTrainingJob(jobId, { status: evt.status });
+          } else if (evt.event === 'completed' && evt.velaTflitePath) {
+            try {
+              const buf = fs.readFileSync(evt.velaTflitePath);
+              const isVela = evt.velaOptimized ?? true;
+              const modelKey = `models/${jobId}/${isVela ? 'model_int8_vela.tflite' : 'model_float32.tflite'}`;
+              await putObject(modelKey, buf, 'application/octet-stream');
+              job.status = 'completed';
+              job.rustfsTfliteVelaKey = modelKey;
+              job.metrics.npuSramKb = evt.sramKb ?? 0;
+              job.metrics.modelSizeKb = evt.modelSizeKb ?? Math.round(buf.byteLength / 1024);
+              job.metrics.estimatedLatencyMs = evt.latencyMs ?? 0;
+              job.metrics.velaOptimized = isVela;
+              await updateTrainingJob(jobId, {
+                status: 'completed',
+                rustfsTfliteVelaKey: modelKey,
+                metrics: job.metrics,
+                logs: job.logs.slice(-200),
+              });
+              doneEmitted = true;
+              broadcastSse(channel, 'done', {
+                status: 'completed',
+                jobId,
+                modelKey,
+                metrics: job.metrics,
+              });
+            } catch (artifactErr) {
+              const msg = `[ERROR] Failed to persist trained model artifact (${evt.velaTflitePath}): ${(artifactErr as Error).message}`;
+              job.logs.push(msg);
+              job.status = 'failed';
+              broadcastSse(channel, 'log', { line: msg, level: 'error' });
             }
-          })
-          .catch((qErr) => {
-            const msg = `[ERROR] Worker stream processing error: ${(qErr as Error).message}`;
-            job.logs.push(msg);
-            broadcastSse(channel, 'log', { line: msg, level: 'error' });
-          });
-      };
-
-      proc.stdout.on('data', (chunk: Buffer) => {
-        stdoutBuf += chunk.toString('utf8');
-        const lines = stdoutBuf.split('\n');
-        stdoutBuf = lines.pop() || '';
-        enqueueLines(lines);
-      });
-
-      proc.stdout.on('end', () => {
-        if (stdoutBuf.trim()) {
-          const tail = stdoutBuf;
-          stdoutBuf = '';
-          enqueueLines([tail]);
-        }
-      });
-
-      proc.stderr.on('data', (chunk: Buffer) => {
-        for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
-          job.logs.push(line);
-          broadcastSse(channel, 'log', { line, level: 'error' });
-        }
-      });
-
-      proc.on('error', async (spawnErr) => {
-        const msg = `[ERROR] Failed to spawn training worker (${pythonBin}): ${spawnErr.message}`;
-        job.logs.push(msg);
-        job.status = 'failed';
-        await updateTrainingJob(jobId, { status: 'failed', logs: job.logs.slice(-200) });
-        broadcastSse(channel, 'log', { line: msg, level: 'error' });
-        if (!doneEmitted) {
-          doneEmitted = true;
-          broadcastSse(channel, 'done', { status: 'failed', jobId });
-        }
-      });
-
-      proc.on('close', async (code) => {
-        await stdoutQueue;
-        if (job.status !== 'completed') {
-          if (code === 0) {
-            const msg = `[ERROR] Worker exited (code 0) without producing a completed model artifact.`;
-            job.logs.push(msg);
-            broadcastSse(channel, 'log', { line: msg, level: 'error' });
-          } else {
-            const msg = `[ERROR] Training worker exited with status code ${code ?? 'unknown'}. See logs above or .data/training_runs/${jobId}/error_trace.log.`;
+          } else if (evt.event === 'error' && evt.message) {
+            const msg = `[ERROR] ${evt.message}`;
             job.logs.push(msg);
             broadcastSse(channel, 'log', { line: msg, level: 'error' });
           }
+        };
+
+        const enqueueLines = (lines: string[]) => {
+          stdoutQueue = stdoutQueue
+            .then(async () => {
+              for (const line of lines) {
+                await handleWorkerLine(line);
+              }
+            })
+            .catch((qErr) => {
+              const msg = `[ERROR] Worker stream processing error: ${(qErr as Error).message}`;
+              job.logs.push(msg);
+              broadcastSse(channel, 'log', { line: msg, level: 'error' });
+            });
+        };
+
+        proc.stdout.on('data', (chunk: Buffer) => {
+          stdoutBuf += chunk.toString('utf8');
+          const lines = stdoutBuf.split('\n');
+          stdoutBuf = lines.pop() || '';
+          enqueueLines(lines);
+        });
+
+        proc.stdout.on('end', () => {
+          if (stdoutBuf.trim()) {
+            const tail = stdoutBuf;
+            stdoutBuf = '';
+            enqueueLines([tail]);
+          }
+        });
+
+        proc.stderr.on('data', (chunk: Buffer) => {
+          for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
+            job.logs.push(line);
+            broadcastSse(channel, 'log', { line, level: 'error' });
+          }
+        });
+
+        proc.on('error', async (spawnErr) => {
+          const msg = `[ERROR] Failed to spawn training worker (${pythonBin}): ${spawnErr.message}`;
+          job.logs.push(msg);
           job.status = 'failed';
           await updateTrainingJob(jobId, { status: 'failed', logs: job.logs.slice(-200) });
+          broadcastSse(channel, 'log', { line: msg, level: 'error' });
           if (!doneEmitted) {
             doneEmitted = true;
             broadcastSse(channel, 'done', { status: 'failed', jobId });
           }
-        } else if (!doneEmitted) {
-          doneEmitted = true;
-          broadcastSse(channel, 'done', {
-            status: 'completed',
-            jobId,
-            modelKey: job.rustfsTfliteVelaKey,
-            metrics: job.metrics,
-          });
-        }
+        });
+
+        proc.on('close', async (code) => {
+          await stdoutQueue;
+          if (job.status !== 'completed') {
+            if (code === 0) {
+              const msg = `[ERROR] Worker exited (code 0) without producing a completed model artifact.`;
+              job.logs.push(msg);
+              broadcastSse(channel, 'log', { line: msg, level: 'error' });
+            } else {
+              const msg = `[ERROR] Training worker exited with status code ${code ?? 'unknown'}. See logs above or .data/training_runs/${jobId}/error_trace.log.`;
+              job.logs.push(msg);
+              broadcastSse(channel, 'log', { line: msg, level: 'error' });
+            }
+            job.status = 'failed';
+            await updateTrainingJob(jobId, { status: 'failed', logs: job.logs.slice(-200) });
+            if (!doneEmitted) {
+              doneEmitted = true;
+              broadcastSse(channel, 'done', { status: 'failed', jobId });
+            }
+          } else if (!doneEmitted) {
+            doneEmitted = true;
+            broadcastSse(channel, 'done', {
+              status: 'completed',
+              jobId,
+              modelKey: job.rustfsTfliteVelaKey,
+              metrics: job.metrics,
+            });
+          }
+        });
+      })().catch(async (asyncErr) => {
+        const msg = `[ERROR] Unexpected training orchestration failure: ${(asyncErr as Error).message}`;
+        job.logs.push(msg);
+        job.status = 'failed';
+        await updateTrainingJob(jobId, { status: 'failed', logs: job.logs.slice(-200) }).catch(() => {});
+        broadcastSse(channel, 'log', { line: msg, level: 'error' });
+        broadcastSse(channel, 'done', { status: 'failed', jobId });
       });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      if (!res.headersSent) {
+        res.status(400).json({ error: (err as Error).message });
+      }
     }
   });
 

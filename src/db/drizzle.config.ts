@@ -1,13 +1,11 @@
-export default {
+import { defineConfig } from 'drizzle-kit';
+
+export default defineConfig({
   schema: './src/db/schema.ts',
   out: './drizzle',
-  dialect: 'postgresql',
+  dialect: 'sqlite',
   dbCredentials: {
-    host: process.env.DB_HOST || 'localhost',
-    port: Number(process.env.DB_PORT || 5432),
-    database: process.env.DB_NAME || 'grove_vision_studio',
-    user: process.env.DB_USER || 'postgres',
-    password: process.env.DB_PASSWORD || '',
-    ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : false,
+    url: process.env.SQLITE_DB_PATH || './.data/studio.db',
   },
-};
+  verbose: true,
+});

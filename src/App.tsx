@@ -158,9 +158,11 @@ export default function App() {
     [],
   );
 
-  // WebSerial Clients (persisted in refs)
+  // WebSerial & SSE Clients (persisted in refs)
   const sscmaRef = useRef<SscmaSerialClient | null>(null);
   const espMonitorRef = useRef<EspSerialMonitor | null>(null);
+  const buildEsRef = useRef<EventSource | null>(null);
+  const trainEsRef = useRef<EventSource | null>(null);
 
   if (!sscmaRef.current) {
     sscmaRef.current = new SscmaSerialClient({
@@ -211,9 +213,9 @@ export default function App() {
           setCapabilities(h.capabilities);
           appendLog(
             'system',
-            `Backend ready · PostgreSQL: ${
-              h.capabilities.postgresConnected ? 'Connected' : 'Local Store'
-            } · RustFS: ${h.capabilities.rustfsConfigured ? 'Connected' : 'Local Mirror'}`,
+            `Backend ready · SQLite (Drizzle): ${
+              h.capabilities.sqliteConnected ? 'Connected' : 'Error'
+            } · RustFS S3: ${h.capabilities.rustfsConfigured ? 'Connected' : 'Not Configured'}`,
             'info',
           );
         }
@@ -462,6 +464,10 @@ export default function App() {
     return () => {
       if (thresholdTimerRef.current) window.clearTimeout(thresholdTimerRef.current);
       if (iouTimerRef.current) window.clearTimeout(iouTimerRef.current);
+      buildEsRef.current?.close();
+      buildEsRef.current = null;
+      trainEsRef.current?.close();
+      trainEsRef.current = null;
       void sscmaRef.current?.disconnect();
       void espMonitorRef.current?.disconnect();
     };
@@ -517,6 +523,12 @@ export default function App() {
 
   // Compile Firmware via Backend arduino-cli + SSE
   const compileFirmware = async (flashAfterBuild = false) => {
+    if (isCompiling || isFlashingXiaoRef.current) {
+      appendLog('build', 'A firmware compile or flash operation is already in progress.', 'warn');
+      return;
+    }
+    buildEsRef.current?.close();
+    buildEsRef.current = null;
     setIsCompiling(true);
     setConsoleTab('build');
     appendLog('build', 'Submitting sketch to arduino-cli compiler...', 'info');
@@ -537,6 +549,9 @@ export default function App() {
 
       const buildId = data.buildId;
       const es = new EventSource(`/api/events/${encodeURIComponent(data.channel)}`);
+      buildEsRef.current = es;
+      let completed = false;
+
       es.addEventListener('log', (evt) => {
         const parsed = JSON.parse((evt as MessageEvent).data) as {
           line: string;
@@ -546,7 +561,9 @@ export default function App() {
       });
 
       es.addEventListener('done', async (evt) => {
+        completed = true;
         es.close();
+        if (buildEsRef.current === es) buildEsRef.current = null;
         setIsCompiling(false);
         const parsed = JSON.parse((evt as MessageEvent).data) as {
           status: 'succeeded' | 'failed';
@@ -555,8 +572,8 @@ export default function App() {
           appBinKey?: string;
         };
 
-        const bResp = await fetch(`/api/firmware/builds/${encodeURIComponent(buildId)}`);
-        if (bResp.ok) {
+        const bResp = await fetch(`/api/firmware/builds/${encodeURIComponent(buildId)}`).catch(() => null);
+        if (bResp?.ok) {
           const bData = (await bResp.json()) as { build: FirmwareBuildRecord };
           setLatestBuild(bData.build);
         }
@@ -571,7 +588,9 @@ export default function App() {
       });
 
       es.onerror = async () => {
+        if (completed) return;
         es.close();
+        if (buildEsRef.current === es) buildEsRef.current = null;
         setIsCompiling(false);
         appendLog('build', 'Build event stream disconnected before completion.', 'error');
         const bResp = await fetch(`/api/firmware/builds/${encodeURIComponent(buildId)}`).catch(() => null);
@@ -629,7 +648,9 @@ export default function App() {
         name: 'sketch.ino.bin',
       });
 
-      if (!espMonitorRef.current) return;
+      if (!espMonitorRef.current) {
+        throw new Error('XIAO serial monitor is not initialized.');
+      }
       const port = await espMonitorRef.current.releaseForEsptool();
       await flashXiaoEsp32S3({
         port,
@@ -651,6 +672,10 @@ export default function App() {
   };
 
   const handleDeployAndFlash = async () => {
+    if (isCompiling || isFlashingXiaoRef.current) {
+      appendLog('build', 'Firmware deploy is already running.', 'warn');
+      return;
+    }
     if (
       latestBuild?.status === 'succeeded' &&
       latestBuild.rustfsAppBinKey &&
@@ -671,6 +696,8 @@ export default function App() {
     modelArch: TrainingJobRecord['modelArch'],
     hyperparams: TrainingHyperparams,
   ) => {
+    trainEsRef.current?.close();
+    trainEsRef.current = null;
     setConsoleTab('training');
     appendLog('training', `Submitting ${modelArch} job to Colab T4 SSCMA worker...`, 'info');
 
@@ -698,6 +725,9 @@ export default function App() {
       }
 
       const es = new EventSource(`/api/events/${encodeURIComponent(data.channel)}`);
+      trainEsRef.current = es;
+      let completed = false;
+
       es.addEventListener('log', (evt) => {
         const parsed = JSON.parse((evt as MessageEvent).data) as {
           line: string;
@@ -732,16 +762,20 @@ export default function App() {
       });
 
       es.addEventListener('done', async () => {
+        completed = true;
         es.close();
-        const finalResp = await fetch(`/api/training/jobs/${encodeURIComponent(jobId)}`);
-        if (finalResp.ok) {
+        if (trainEsRef.current === es) trainEsRef.current = null;
+        const finalResp = await fetch(`/api/training/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
+        if (finalResp?.ok) {
           const j = (await finalResp.json()) as { job: TrainingJobRecord };
           setActiveTrainingJob(j.job);
         }
       });
 
       es.onerror = async () => {
+        if (completed) return;
         es.close();
+        if (trainEsRef.current === es) trainEsRef.current = null;
         appendLog('training', 'Training event stream disconnected. Syncing job status...', 'warn');
         const finalResp = await fetch(`/api/training/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
         if (finalResp?.ok) {
@@ -809,6 +843,7 @@ export default function App() {
           sscmaRef.current.resumeReaderAfterFlash();
         } else {
           await sscmaRef.current.disconnect();
+          setGroveConnected(false);
         }
         setTimeout(() => setXmodemProgress({ active: false, percent: 0, label: '' }), 1500);
       }
@@ -1198,8 +1233,8 @@ export default function App() {
               </p>
 
               <div className="grid grid-cols-2 gap-2 p-2.5 rounded bg-[#FAF9F8] border border-[#E1DFDD] text-[11px] font-mono-tabular">
-                <div>PostgreSQL: {capabilities?.postgresConnected ? 'Connected' : 'Local Fallback'}</div>
-                <div>RustFS S3: {capabilities?.rustfsConfigured ? 'Connected' : 'Local Mirror'}</div>
+                <div>SQLite (Drizzle): {capabilities?.sqliteConnected ? 'Connected' : 'Error'}</div>
+                <div>RustFS S3: {capabilities?.rustfsConfigured ? 'Connected' : 'Not Configured'}</div>
                 <div>arduino-cli: {capabilities?.arduinoCliAvailable ? 'Ready' : 'Not Installed'}</div>
                 <div>Ethos-U Vela: {capabilities?.velaAvailable ? 'Ready' : 'Not Installed'}</div>
               </div>
