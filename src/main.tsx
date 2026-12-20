@@ -1,5 +1,6 @@
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
+import {ErrorBoundary} from './components/ErrorBoundary.tsx';
 import './index.css';
 
 // Defer ResizeObserver callbacks via requestAnimationFrame to prevent Chromium
@@ -22,8 +23,24 @@ if (typeof window !== 'undefined' && typeof window.ResizeObserver !== 'undefined
       event.message === 'ResizeObserver loop limit exceeded'
     ) {
       event.stopImmediatePropagation();
+      return;
     }
+    console.error('[Grove Vision Studio] Window error:', {
+      message: event.message,
+      source: event.filename,
+      line: event.lineno,
+      col: event.colno,
+      error: event.error,
+    });
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    console.error('[Grove Vision Studio] Unhandled promise rejection:', event.reason);
   });
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(
+  <ErrorBoundary>
+    <App />
+  </ErrorBoundary>,
+);

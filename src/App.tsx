@@ -215,7 +215,9 @@ export default function App() {
             'system',
             `Backend ready · SQLite (Drizzle): ${
               h.capabilities.sqliteConnected ? 'Connected' : 'Error'
-            } · RustFS S3: ${h.capabilities.rustfsConfigured ? 'Connected' : 'Not Configured'}`,
+            } · Project Folder Storage: ${
+              h.capabilities.storageReady ? `Ready (${h.capabilities.projectsRoot})` : 'Unavailable'
+            }`,
             'info',
           );
         }
@@ -511,7 +513,7 @@ export default function App() {
       });
       if (resp.ok) {
         await refreshDataset();
-        appendLog('system', 'Captured USB frame and saved to RustFS dataset.', 'success');
+        appendLog('system', 'Captured USB frame and saved to local project dataset folder.', 'success');
       } else {
         const errData = (await resp.json().catch(() => ({}))) as { error?: string };
         appendLog('system', errData.error || 'Failed to save captured USB frame.', 'error');
@@ -678,13 +680,13 @@ export default function App() {
     }
     if (
       latestBuild?.status === 'succeeded' &&
-      latestBuild.rustfsAppBinKey &&
+      latestBuild.appBinKey &&
       latestBuild.sourceIno === inoCode
     ) {
       await flashCompiledBuildToXiao({
-        bootloaderKey: latestBuild.rustfsBootloaderKey,
-        partitionsKey: latestBuild.rustfsPartitionsKey,
-        appBinKey: latestBuild.rustfsAppBinKey,
+        bootloaderKey: latestBuild.bootloaderKey,
+        partitionsKey: latestBuild.partitionsKey,
+        appBinKey: latestBuild.appBinKey,
       });
       return;
     }
@@ -814,7 +816,7 @@ export default function App() {
         label = opts.localFile.name;
       } else if (opts.modelKey) {
         const r = await fetch(`/api/storage/object?key=${encodeURIComponent(opts.modelKey)}`);
-        if (!r.ok) throw new Error('Failed to download Vela artifact from RustFS');
+        if (!r.ok) throw new Error('Failed to load Vela artifact from local project folder');
         bytes = new Uint8Array(await r.arrayBuffer());
       } else {
         return;
@@ -1234,7 +1236,7 @@ export default function App() {
 
               <div className="grid grid-cols-2 gap-2 p-2.5 rounded bg-[#FAF9F8] border border-[#E1DFDD] text-[11px] font-mono-tabular">
                 <div>SQLite (Drizzle): {capabilities?.sqliteConnected ? 'Connected' : 'Error'}</div>
-                <div>RustFS S3: {capabilities?.rustfsConfigured ? 'Connected' : 'Not Configured'}</div>
+                <div>Project Storage: {capabilities?.storageReady ? 'Local Folder' : 'Unavailable'}</div>
                 <div>arduino-cli: {capabilities?.arduinoCliAvailable ? 'Ready' : 'Not Installed'}</div>
                 <div>Ethos-U Vela: {capabilities?.velaAvailable ? 'Ready' : 'Not Installed'}</div>
               </div>

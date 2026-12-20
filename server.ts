@@ -9,11 +9,14 @@ import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import {
   initDatabase,
+  closeDatabase,
   isSqliteConnected,
   listProjects,
   getProject,
   upsertProject,
+  deleteProject,
   listDatasetsByProject,
+  getDatasetWithSamples,
   upsertDataset,
   addDatasetSample,
   updateSampleAnnotations,
@@ -29,13 +32,22 @@ import {
 } from './server/db.ts';
 import {
   initStorage,
-  isRustFsConfigured,
+  isStorageReady,
+  getProjectsRootDisplay,
+  ensureProjectWorkspace,
+  syncProjectFiles,
+  syncDatasetManifest,
+  syncFirmwareBuildFiles,
+  syncTrainingJobFiles,
+  deleteProjectWorkspace,
+  listProjectFiles,
   StorageUnavailableError,
   putObject,
   getObject,
   deleteObject,
 } from './server/storage.ts';
 import { askVisionStudioAssistant, isGeminiConfigured } from './server/gemini.ts';
+import { createLogger, flushLogsSync, getLogDirectory } from './server/logger.ts';
 import type {
   EnvironmentCapabilities,
   FirmwareBuildRecord,
@@ -45,6 +57,8 @@ import type {
   YoloBox,
 } from './src/types/studio.ts';
 
+const log = createLogger('server');
+const httpLog = createLogger('http');
 const PORT = Number(process.env.PORT || 3000);
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const ARDUINO_WORK_ROOT = path.resolve(
@@ -68,9 +82,18 @@ function resolveInside(baseDir: string, childName: string): string {
   return resolved;
 }
 
+const IS_WINDOWS = process.platform === 'win32';
+const MAX_SOURCE_INO_BYTES = 512 * 1024;
+const ARDUINO_COMPILE_TIMEOUT_MS = 10 * 60 * 1000;
+const CAPABILITIES_CACHE_TTL_MS = 15_000;
+const activeChildProcs = new Set<ReturnType<typeof spawn>>();
+
+let cachedCapabilities: { expiresAt: number; value: EnvironmentCapabilities } | null = null;
+
 function commandExists(cmd: string): boolean {
   try {
-    execFileSync('which', [cmd], { stdio: 'ignore' });
+    const lookupBin = IS_WINDOWS ? 'where' : 'which';
+    execFileSync(lookupBin, [cmd], { stdio: 'ignore', timeout: 2000 });
     return true;
   } catch {
     return false;
@@ -83,40 +106,72 @@ function detectGpu(): { available: boolean; name: string | null } {
       encoding: 'utf8',
       timeout: 2000,
     }).trim();
-    return out ? { available: true, name: out.split('\n')[0].trim() } : { available: false, name: null };
+    return out ? { available: true, name: out.split(/\r?\n/)[0].trim() } : { available: false, name: null };
   } catch {
     return { available: false, name: null };
   }
 }
 
-function resolveSscmaPython(): string | null {
-  if (process.env.SSCMA_PYTHON && fs.existsSync(process.env.SSCMA_PYTHON)) {
-    return process.env.SSCMA_PYTHON;
+function resolveSscmaDir(): string {
+  const candidates = [
+    process.env.SSCMA_DIR?.trim(),
+    path.join(process.cwd(), '.tools', 'ModelAssistant'),
+    '/content/ModelAssistant',
+  ].filter((p): p is string => Boolean(p));
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'tools', 'train.py'))) {
+      return candidate;
+    }
   }
-  const venvPy = '/opt/sscma-venv/bin/python';
-  if (fs.existsSync(venvPy)) {
-    return venvPy;
+  return candidates[0] || path.join(process.cwd(), '.tools', 'ModelAssistant');
+}
+
+function resolveSscmaPython(): string | null {
+  const candidates = [
+    process.env.SSCMA_PYTHON?.trim(),
+    path.join(process.cwd(), '.venv-sscma', 'Scripts', 'python.exe'),
+    path.join(process.cwd(), '.venv-sscma', 'bin', 'python'),
+    '/opt/sscma-venv/bin/python',
+  ].filter((p): p is string => Boolean(p));
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
   }
   if (commandExists('python3')) return 'python3';
+  if (commandExists('python')) return 'python';
   return null;
 }
 
 function isVelaAvailable(): boolean {
-  return (
-    commandExists('vela') ||
-    fs.existsSync('/opt/sscma-venv/bin/vela') ||
-    fs.existsSync('/usr/local/bin/vela') ||
-    fs.existsSync(path.join(os.homedir(), '.local', 'bin', 'vela'))
-  );
+  const localCandidates = [
+    path.join(process.cwd(), '.venv-sscma', 'Scripts', 'vela.exe'),
+    path.join(process.cwd(), '.venv-sscma', 'bin', 'vela'),
+    '/opt/sscma-venv/bin/vela',
+    '/usr/local/bin/vela',
+    path.join(os.homedir(), '.local', 'bin', 'vela'),
+  ];
+  const pyBin = resolveSscmaPython();
+  if (pyBin && path.isAbsolute(pyBin)) {
+    localCandidates.unshift(path.join(path.dirname(pyBin), IS_WINDOWS ? 'vela.exe' : 'vela'));
+  }
+  return localCandidates.some((p) => fs.existsSync(p)) || commandExists('vela');
 }
 
 function resolveArduinoCli(): string | null {
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const programFiles = process.env.ProgramFiles || '';
   const candidates = [
-    process.env.ARDUINO_CLI_PATH,
+    process.env.ARDUINO_CLI_PATH?.trim(),
+    programFiles ? path.join(programFiles, 'Arduino CLI', 'arduino-cli.exe') : '',
+    localAppData ? path.join(localAppData, 'Programs', 'Arduino CLI', 'arduino-cli.exe') : '',
+    localAppData ? path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'arduino-cli.exe') : '',
+    path.join(os.homedir(), 'bin', IS_WINDOWS ? 'arduino-cli.exe' : 'arduino-cli'),
     '/usr/local/bin/arduino-cli',
     '/usr/bin/arduino-cli',
     '/root/bin/arduino-cli',
-    path.join(os.homedir(), 'bin', 'arduino-cli'),
   ].filter((p): p is string => Boolean(p));
 
   for (const candidate of candidates) {
@@ -130,12 +185,24 @@ function resolveArduinoCli(): string | null {
   return null;
 }
 
-function getCapabilities(): EnvironmentCapabilities {
-  const sscmaDir = process.env.SSCMA_DIR || '/content/ModelAssistant';
+function getCapabilities(forceRefresh = false): EnvironmentCapabilities {
+  const now = Date.now();
+  if (!forceRefresh && cachedCapabilities && cachedCapabilities.expiresAt > now) {
+    return {
+      ...cachedCapabilities.value,
+      sqliteConnected: isSqliteConnected(),
+      storageReady: isStorageReady(),
+      projectsRoot: getProjectsRootDisplay(),
+      geminiConfigured: isGeminiConfigured(),
+    };
+  }
+
+  const sscmaDir = resolveSscmaDir();
   const gpu = detectGpu();
-  return {
+  const value: EnvironmentCapabilities = {
     sqliteConnected: isSqliteConnected(),
-    rustfsConfigured: isRustFsConfigured(),
+    storageReady: isStorageReady(),
+    projectsRoot: getProjectsRootDisplay(),
     arduinoCliAvailable: resolveArduinoCli() !== null,
     colabGpuAvailable: gpu.available,
     gpuName: gpu.name,
@@ -143,6 +210,12 @@ function getCapabilities(): EnvironmentCapabilities {
     velaAvailable: isVelaAvailable(),
     geminiConfigured: isGeminiConfigured(),
   };
+  cachedCapabilities = { expiresAt: now + CAPABILITIES_CACHE_TTL_MS, value };
+  return value;
+}
+
+function getRequestId(res: Response): string {
+  return String((res.locals as { requestId?: string }).requestId || 'unknown');
 }
 
 // SSE subscriber pools + short-lived event history keyed by channel (e.g., `build:<id>` or `train:<id>`)
@@ -214,19 +287,78 @@ const upload = multer({
 });
 
 async function startServer(): Promise<void> {
+  const bootStartMs = Date.now();
   await initDatabase();
-  await initStorage();
+  const storageInfo = await initStorage();
+  if (storageInfo.storageReady) {
+    try {
+      const existingProjects = await listProjects();
+      for (const proj of existingProjects) {
+        syncProjectFiles(proj);
+        const dsList = await listDatasetsByProject(proj.id);
+        for (const ds of dsList) {
+          syncDatasetManifest(ds);
+        }
+      }
+      if (existingProjects.length > 0) {
+        log.info('Synchronized existing SQLite projects to local folders', {
+          projectCount: existingProjects.length,
+          projectsRoot: getProjectsRootDisplay(),
+        });
+      }
+    } catch (syncErr) {
+      log.warn('Initial project folder sync encountered an error', { error: syncErr });
+    }
+  }
   fs.mkdirSync(ARDUINO_WORK_ROOT, { recursive: true });
   fs.mkdirSync(TRAINING_WORK_ROOT, { recursive: true });
 
   const app = express();
+  app.disable('x-powered-by');
+
+  // Security headers (iframe-safe for AI Studio preview; enables WebSerial for USB flashing)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'serial=(self), camera=(self)');
+    next();
+  });
+
+  // Request correlation ID & structured API/slow-request tracing
+  app.use((req, res, next) => {
+    const incomingId = req.headers['x-request-id'];
+    const requestId =
+      typeof incomingId === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(incomingId)
+        ? incomingId
+        : crypto.randomUUID().slice(0, 12);
+    (res.locals as { requestId: string }).requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+
+    const startNs = process.hrtime.bigint();
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      const isApi = req.path.startsWith('/api/');
+      const isHealth = req.path === '/api/health';
+      if ((isApi && !isHealth) || res.statusCode >= 400 || durationMs >= 1000) {
+        const level = res.statusCode >= 500 ? 'error' : res.statusCode >= 400 || durationMs >= 1000 ? 'warn' : 'info';
+        httpLog[level](`${req.method} ${req.path} -> ${res.statusCode}`, {
+          requestId,
+          status: res.statusCode,
+          durationMs: Math.round(durationMs * 100) / 100,
+        });
+      }
+    });
+    next();
+  });
+
   app.use(express.json({ limit: '25mb' }));
 
   // Health & Environment Capabilities
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', (req, res) => {
+    const refresh = req.query.refresh === '1';
     res.json({
       ok: true,
-      capabilities: getCapabilities(),
+      capabilities: getCapabilities(refresh),
     });
   });
 
@@ -304,9 +436,47 @@ async function startServer(): Promise<void> {
         generatedIno: body.generatedIno,
         updatedAt: new Date().toISOString(),
       });
+      syncProjectFiles(saved);
       res.json({ project: saved });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/projects/:id', async (req, res) => {
+    try {
+      const id = assertSafeId(req.params.id, 'project id');
+      const deleted = await deleteProject(id);
+      if (!deleted) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      deleteProjectWorkspace(id);
+      res.json({ ok: true });
+    } catch (err) {
+      const status = err instanceof StorageUnavailableError ? err.statusCode : 400;
+      res.status(status).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/projects/:projectId/files', async (req, res) => {
+    try {
+      const projectId = assertSafeId(req.params.projectId, 'project id');
+      const project = await getProject(projectId);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      ensureProjectWorkspace(projectId);
+      const files = listProjectFiles(projectId);
+      res.json({
+        projectId,
+        root: `${getProjectsRootDisplay()}/${projectId}`,
+        files,
+      });
+    } catch (err) {
+      const status = err instanceof StorageUnavailableError ? err.statusCode : 400;
+      res.status(status).json({ error: (err as Error).message });
     }
   });
 
@@ -341,6 +511,8 @@ async function startServer(): Promise<void> {
         classNames: classNames.map((c) => String(c).slice(0, 48)),
         createdAt: new Date().toISOString(),
       });
+      const fullDataset = (await getDatasetWithSamples(id)) ?? saved;
+      syncDatasetManifest(fullDataset);
       res.json({ dataset: saved });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -350,10 +522,9 @@ async function startServer(): Promise<void> {
   // Upload image file (multipart) or base64 USB frame snapshot
   app.post('/api/datasets/:datasetId/samples', upload.single('image'), async (req, res) => {
     try {
-      if (!isRustFsConfigured()) {
+      if (!isStorageReady()) {
         res.status(503).json({
-          error:
-            'RustFS object storage is not configured. Set RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY, and RUSTFS_SECRET_KEY in .env.',
+          error: 'Local project storage directory is unavailable. Check folder permissions.',
         });
         return;
       }
@@ -371,12 +542,12 @@ async function startServer(): Promise<void> {
 
       let buffer: Buffer;
       let contentType = 'image/jpeg';
-      let filename = String(req.body.filename || `frame_${Date.now()}.jpg`).replace(/[^a-zA-Z0-9._-]/g, '_');
+      let filename = path.basename(String(req.body.filename || `frame_${Date.now()}.jpg`)).replace(/[^a-zA-Z0-9._-]/g, '_');
 
       if (req.file) {
         buffer = req.file.buffer;
         contentType = req.file.mimetype || 'image/jpeg';
-        filename = req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+        filename = path.basename(req.file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
       } else if (typeof req.body.base64Image === 'string') {
         const cleanB64 = req.body.base64Image
           .replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '')
@@ -416,7 +587,7 @@ async function startServer(): Promise<void> {
       }
 
       const sampleId = `smp_${crypto.randomBytes(6).toString('hex')}`;
-      const key = `datasets/${datasetId}/${sampleId}_${filename}`;
+      const key = `${projectId}/datasets/${datasetId}/${sampleId}_${filename}`;
       await putObject(key, buffer, contentType);
 
       let sample;
@@ -426,7 +597,7 @@ async function startServer(): Promise<void> {
           datasetId,
           projectId,
           filename,
-          rustfsImageKey: key,
+          imageKey: key,
           imageUrl: `/api/storage/object?key=${encodeURIComponent(key)}`,
           width: Number.isFinite(width) && width > 0 ? Math.round(width) : 240,
           height: Number.isFinite(height) && height > 0 ? Math.round(height) : 240,
@@ -434,6 +605,8 @@ async function startServer(): Promise<void> {
           yoloAnnotations: annotations,
           createdAt: new Date().toISOString(),
         });
+        const fullDataset = await getDatasetWithSamples(datasetId);
+        if (fullDataset) syncDatasetManifest(fullDataset);
       } catch (dbErr) {
         await deleteObject(key).catch(() => {});
         throw dbErr;
@@ -481,6 +654,8 @@ async function startServer(): Promise<void> {
         res.status(404).json({ error: `Sample '${sampleId}' not found` });
         return;
       }
+      const fullDataset = await getDatasetWithSamples(updated.datasetId);
+      if (fullDataset) syncDatasetManifest(fullDataset);
       res.json({ ok: true, count: sanitized.length });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -490,9 +665,11 @@ async function startServer(): Promise<void> {
   app.delete('/api/samples/:sampleId', async (req, res) => {
     try {
       const sampleId = assertSafeId(req.params.sampleId, 'sample id');
-      const key = await deleteDatasetSample(sampleId);
-      if (key) {
-        await deleteObject(key).catch(() => {});
+      const deleted = await deleteDatasetSample(sampleId);
+      if (deleted) {
+        await deleteObject(deleted.imageKey).catch(() => {});
+        const fullDataset = await getDatasetWithSamples(deleted.datasetId);
+        if (fullDataset) syncDatasetManifest(fullDataset);
       }
       res.json({ ok: true });
     } catch (err) {
@@ -500,7 +677,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Object Storage Retrieval (datasets, Vela .tflite models, firmware .bin files)
+  // Local Project Folder File Retrieval (datasets, Vela .tflite models, firmware .bin files)
   app.get('/api/storage/object', async (req, res) => {
     try {
       const key = String(req.query.key || '');
@@ -526,10 +703,9 @@ async function startServer(): Promise<void> {
   // Arduino CLI Compilation Endpoint (XIAO ESP32S3)
   app.post('/api/firmware/compile', async (req, res) => {
     try {
-      if (!isRustFsConfigured()) {
+      if (!isStorageReady()) {
         res.status(503).json({
-          error:
-            'RustFS object storage is not configured. Set RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY, and RUSTFS_SECRET_KEY in .env.',
+          error: 'Local project storage directory is unavailable. Check folder permissions.',
         });
         return;
       }
@@ -541,6 +717,10 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'projectId and sourceIno are required' });
         return;
       }
+      if (Buffer.byteLength(sourceIno, 'utf8') > MAX_SOURCE_INO_BYTES) {
+        res.status(413).json({ error: 'Sketch sourceIno exceeds 512 KB limit' });
+        return;
+      }
       assertSafeId(projectId, 'project id');
 
       const buildId = `bld_${crypto.randomBytes(6).toString('hex')}`;
@@ -549,9 +729,9 @@ async function startServer(): Promise<void> {
         projectId,
         sourceIno,
         status: 'compiling',
-        rustfsBootloaderKey: null,
-        rustfsPartitionsKey: null,
-        rustfsAppBinKey: null,
+        bootloaderKey: null,
+        partitionsKey: null,
+        appBinKey: null,
         compilerLog: '',
         createdAt: new Date().toISOString(),
       };
@@ -595,6 +775,7 @@ async function startServer(): Promise<void> {
             status: 'failed',
             compilerLog: logs.join('\n'),
           });
+          syncFirmwareBuildFiles(projectId, buildId, logs.join('\n'), sourceIno);
           broadcastSse(channel, 'done', { status: 'failed', buildId });
           return;
         }
@@ -607,6 +788,18 @@ async function startServer(): Promise<void> {
               ['compile', '--fqbn', fqbn, '--output-dir', buildOutDir, sketchFolder],
               { shell: false },
             );
+            activeChildProcs.add(proc);
+            const timeoutHandle = setTimeout(() => {
+              if (!settled) {
+                pushLog(`[arduino-cli] Compilation timed out after ${ARDUINO_COMPILE_TIMEOUT_MS / 60000} minutes; terminating process.`, 'error');
+                try {
+                  proc.kill('SIGTERM');
+                } catch {
+                  // Ignore kill failure
+                }
+              }
+            }, ARDUINO_COMPILE_TIMEOUT_MS);
+            timeoutHandle.unref();
 
             let outBuf = '';
             let errBuf = '';
@@ -632,17 +825,23 @@ async function startServer(): Promise<void> {
             });
 
             proc.on('error', (spawnErr) => {
+              clearTimeout(timeoutHandle);
+              activeChildProcs.delete(proc);
               if (settled) return;
               settled = true;
+              log.error('arduino-cli spawn failed', { buildId, arduinoCliBin, error: spawnErr });
               pushLog(`[arduino-cli] Failed to spawn ${arduinoCliBin}: ${spawnErr.message}`, 'error');
               resolve({ code: -1, stderrText: spawnErr.message });
             });
 
             proc.on('close', (code) => {
+              clearTimeout(timeoutHandle);
+              activeChildProcs.delete(proc);
               if (settled) return;
               settled = true;
               if (outBuf.trim()) pushLog(outBuf.trim(), 'info');
               if (errBuf.trim()) pushLog(errBuf.trim(), 'error');
+              log.info('arduino-cli finished', { buildId, fqbn, exitCode: code });
               resolve({ code, stderrText: fullErr });
             });
           });
@@ -674,6 +873,7 @@ async function startServer(): Promise<void> {
             status: 'failed',
             compilerLog: logs.join('\n'),
           });
+          syncFirmwareBuildFiles(projectId, buildId, logs.join('\n'), sourceIno);
           broadcastSse(channel, 'done', { status: 'failed', buildId });
           return;
         }
@@ -731,36 +931,37 @@ async function startServer(): Promise<void> {
 
         if (bootFile) {
           bootKey = await putObject(
-            `firmware/${buildId}/bootloader.bin`,
+            `${projectId}/firmware/builds/${buildId}/bootloader.bin`,
             fs.readFileSync(bootFile),
             'application/octet-stream',
           );
         }
         if (partFile) {
           partKey = await putObject(
-            `firmware/${buildId}/partitions.bin`,
+            `${projectId}/firmware/builds/${buildId}/partitions.bin`,
             fs.readFileSync(partFile),
             'application/octet-stream',
           );
         }
         const appKey = await putObject(
-          `firmware/${buildId}/sketch.ino.bin`,
+          `${projectId}/firmware/builds/${buildId}/sketch.ino.bin`,
           appBuf,
           'application/octet-stream',
         );
 
         pushLog(
-          `[arduino-cli] Build successful! sketch.ino.bin (${appSize} bytes) stored for WebSerial esptool-js flash.`,
+          `[arduino-cli] Build successful! sketch.ino.bin (${appSize} bytes) saved to ${appKey} for WebSerial esptool-js flash.`,
           'success',
         );
         await updateFirmwareBuild(buildId, {
           status: 'succeeded',
-          rustfsBootloaderKey: bootKey,
-          rustfsPartitionsKey: partKey,
-          rustfsAppBinKey: appKey,
+          bootloaderKey: bootKey,
+          partitionsKey: partKey,
+          appBinKey: appKey,
           flashSizeBytes: appSize,
           compilerLog: logs.join('\n'),
         });
+        syncFirmwareBuildFiles(projectId, buildId, logs.join('\n'), sourceIno);
         broadcastSse(channel, 'done', {
           status: 'succeeded',
           buildId,
@@ -812,10 +1013,9 @@ async function startServer(): Promise<void> {
   // SSCMA Training & Ethos-U55 Vela Compilation
   app.post('/api/training/start', async (req, res) => {
     try {
-      if (!isRustFsConfigured()) {
+      if (!isStorageReady()) {
         res.status(503).json({
-          error:
-            'RustFS object storage is not configured. Set RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY, and RUSTFS_SECRET_KEY in .env.',
+          error: 'Local project storage directory is unavailable. Check folder permissions.',
         });
         return;
       }
@@ -831,6 +1031,25 @@ async function startServer(): Promise<void> {
       }
       assertSafeId(projectId, 'project id');
       assertSafeId(datasetId, 'dataset id');
+      if (!['swift_yolo_tiny', 'swift_yolo_240', 'fomo_mobilenetv2'].includes(modelArch)) {
+        res.status(400).json({ error: `Unsupported model architecture: ${modelArch}` });
+        return;
+      }
+      const epochs = Number(hyperparams.epochs);
+      const batchSize = Number(hyperparams.batchSize);
+      const inputSize = Number(hyperparams.inputSize);
+      const learningRate = Number(hyperparams.learningRate);
+      const pruneSparsity = Number(hyperparams.pruneSparsity ?? 0);
+      if (
+        !Number.isFinite(epochs) || epochs < 1 || epochs > 500 ||
+        !Number.isFinite(batchSize) || batchSize < 1 || batchSize > 128 ||
+        ![96, 192, 240].includes(inputSize) ||
+        !Number.isFinite(learningRate) || learningRate <= 0 || learningRate > 1 ||
+        !Number.isFinite(pruneSparsity) || pruneSparsity < 0 || pruneSparsity > 0.9
+      ) {
+        res.status(400).json({ error: 'Invalid training hyperparameter bounds' });
+        return;
+      }
 
       const datasets = await listDatasetsByProject(projectId);
       const dataset = datasets.find((d) => d.id === datasetId);
@@ -871,7 +1090,7 @@ async function startServer(): Promise<void> {
           estimatedLatencyMs: 0,
           velaOptimized: false,
         },
-        rustfsTfliteVelaKey: null,
+        tfliteVelaKey: null,
         logs: [],
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -887,7 +1106,7 @@ async function startServer(): Promise<void> {
         const rawImgsDir = path.join(runDir, 'raw_images');
         fs.mkdirSync(rawImgsDir, { recursive: true });
 
-        const sscmaDir = process.env.SSCMA_DIR || '/content/ModelAssistant';
+        const sscmaDir = resolveSscmaDir();
         const hasSscma = fs.existsSync(path.join(sscmaDir, 'tools', 'train.py'));
         const hasVela = isVelaAvailable();
         const pythonBin = resolveSscmaPython();
@@ -895,7 +1114,8 @@ async function startServer(): Promise<void> {
         if (!pythonBin || !hasSscma || !hasVela) {
           const msg =
             '[INFO] Colab T4 GPU / Seeed-Studio/ModelAssistant / ethos-u-vela toolchain is not present on this host. ' +
-            'Run colab_setup.sh in a Google Colab T4 GPU runtime to execute live SSCMA training & Vela NPU compilation.';
+            'Run setup-windows.ps1 (Windows) or colab_setup.sh (Linux/Colab) to install the training toolchain.';
+          log.warn('Training toolchain missing on host', { jobId, pythonBin, hasSscma, hasVela, sscmaDir });
           job.logs.push(msg);
           job.status = 'failed';
           await updateTrainingJob(jobId, { status: 'failed', logs: job.logs });
@@ -904,10 +1124,10 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        // Materialize dataset images from RustFS/local storage for Python worker
+        // Materialize dataset images from local project folder for Python worker
         const manifestSamples = [];
         for (const s of datasetSamples) {
-          const obj = await getObject(s.rustfsImageKey);
+          const obj = await getObject(s.imageKey);
           if (!obj) continue;
           const localPath = path.join(rawImgsDir, `${s.id}_${path.basename(s.filename)}`);
           fs.writeFileSync(localPath, obj.buffer);
@@ -920,7 +1140,7 @@ async function startServer(): Promise<void> {
         }
 
         if (manifestSamples.length === 0) {
-          const msg = '[ERROR] None of the annotated sample image files could be retrieved from object storage.';
+          const msg = '[ERROR] None of the annotated sample image files could be found in the project folder.';
           job.logs.push(msg);
           job.status = 'failed';
           await updateTrainingJob(jobId, { status: 'failed', logs: job.logs });
@@ -971,9 +1191,11 @@ async function startServer(): Promise<void> {
         const venvBinDir = path.dirname(pythonBin);
         const workerEnv = {
           ...process.env,
-          PATH: venvBinDir !== '.' ? `${venvBinDir}:${process.env.PATH || ''}` : process.env.PATH,
+          PATH: venvBinDir !== '.' ? `${venvBinDir}${path.delimiter}${process.env.PATH || ''}` : process.env.PATH,
         };
         const proc = spawn(pythonBin, workerArgs, { shell: false, env: workerEnv });
+        activeChildProcs.add(proc);
+        log.info('Spawned SSCMA training worker', { jobId, pythonBin, modelArch, epochs: hyperparams.epochs });
 
         let stdoutBuf = '';
         let stdoutQueue: Promise<void> = Promise.resolve();
@@ -1043,20 +1265,21 @@ async function startServer(): Promise<void> {
             try {
               const buf = fs.readFileSync(evt.velaTflitePath);
               const isVela = evt.velaOptimized ?? true;
-              const modelKey = `models/${jobId}/${isVela ? 'model_int8_vela.tflite' : 'model_float32.tflite'}`;
+              const modelKey = `${projectId}/models/${jobId}/${isVela ? 'model_int8_vela.tflite' : 'model_float32.tflite'}`;
               await putObject(modelKey, buf, 'application/octet-stream');
               job.status = 'completed';
-              job.rustfsTfliteVelaKey = modelKey;
+              job.tfliteVelaKey = modelKey;
               job.metrics.npuSramKb = evt.sramKb ?? 0;
               job.metrics.modelSizeKb = evt.modelSizeKb ?? Math.round(buf.byteLength / 1024);
               job.metrics.estimatedLatencyMs = evt.latencyMs ?? 0;
               job.metrics.velaOptimized = isVela;
               await updateTrainingJob(jobId, {
                 status: 'completed',
-                rustfsTfliteVelaKey: modelKey,
+                tfliteVelaKey: modelKey,
                 metrics: job.metrics,
                 logs: job.logs.slice(-200),
               });
+              syncTrainingJobFiles(job);
               doneEmitted = true;
               broadcastSse(channel, 'done', {
                 status: 'completed',
@@ -1114,6 +1337,8 @@ async function startServer(): Promise<void> {
         });
 
         proc.on('error', async (spawnErr) => {
+          activeChildProcs.delete(proc);
+          log.error('Failed to spawn training worker', { jobId, pythonBin, error: spawnErr });
           const msg = `[ERROR] Failed to spawn training worker (${pythonBin}): ${spawnErr.message}`;
           job.logs.push(msg);
           job.status = 'failed';
@@ -1126,6 +1351,8 @@ async function startServer(): Promise<void> {
         });
 
         proc.on('close', async (code) => {
+          activeChildProcs.delete(proc);
+          log.info('Training worker closed', { jobId, exitCode: code, finalStatus: job.status });
           await stdoutQueue;
           if (job.status !== 'completed') {
             if (code === 0) {
@@ -1139,6 +1366,7 @@ async function startServer(): Promise<void> {
             }
             job.status = 'failed';
             await updateTrainingJob(jobId, { status: 'failed', logs: job.logs.slice(-200) });
+            syncTrainingJobFiles(job);
             if (!doneEmitted) {
               doneEmitted = true;
               broadcastSse(channel, 'done', { status: 'failed', jobId });
@@ -1148,7 +1376,7 @@ async function startServer(): Promise<void> {
             broadcastSse(channel, 'done', {
               status: 'completed',
               jobId,
-              modelKey: job.rustfsTfliteVelaKey,
+              modelKey: job.tfliteVelaKey,
               metrics: job.metrics,
             });
           }
@@ -1216,9 +1444,17 @@ async function startServer(): Promise<void> {
   });
 
   // JSON error handler for Multer / malformed JSON / API errors
-  app.use('/api', (err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  app.use('/api', (err: Error, req: Request, res: Response, _next: NextFunction) => {
+    const requestId = getRequestId(res);
     const status = err.message.includes('File too large') ? 413 : 400;
-    res.status(status).json({ error: err.message || 'API request failed' });
+    log.error('Unhandled API error', {
+      requestId,
+      method: req.method,
+      path: req.path,
+      status,
+      error: err,
+    });
+    res.status(status).json({ error: err.message || 'API request failed', requestId });
   });
 
   // Vite dev middleware or production static assets
@@ -1232,11 +1468,19 @@ async function startServer(): Promise<void> {
     const distDir = path.resolve(process.cwd(), 'dist');
     const indexHtml = path.join(distDir, 'index.html');
     if (!fs.existsSync(indexHtml)) {
-      console.warn(
-        '[Grove Vision Studio] WARNING: dist/index.html is missing. Run "npm run build" before starting in production mode.',
-      );
+      log.warn('dist/index.html is missing. Run "npm run build" before starting in production mode.');
     }
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        maxAge: '1h',
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      }),
+    );
     app.get('*', (_req, res) => {
       if (!fs.existsSync(indexHtml)) {
         res
@@ -1249,12 +1493,64 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Grove Vision Studio] Listening on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    const caps = getCapabilities(true);
+    log.info('Grove Vision Studio server started', {
+      url: `http://0.0.0.0:${PORT}`,
+      platform: process.platform,
+      node: process.version,
+      env: process.env.NODE_ENV || 'development',
+      bootDurationMs: Date.now() - bootStartMs,
+      logDir: getLogDirectory(),
+      capabilities: caps,
+    });
   });
+
+  // Graceful shutdown: close HTTP listener, terminate child workers, flush SQLite WAL & logs
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log.info(`Received ${signal}; shutting down gracefully...`, {
+      activeSubprocesses: activeChildProcs.size,
+    });
+    for (const proc of activeChildProcs) {
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // Ignore
+      }
+    }
+    server.close(() => {
+      closeDatabase();
+      flushLogsSync();
+      process.exit(0);
+    });
+    setTimeout(() => {
+      closeDatabase();
+      flushLogsSync();
+      process.exit(0);
+    }, 5000).unref();
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
+process.on('uncaughtException', (err) => {
+  log.error('Uncaught exception', { error: err });
+  flushLogsSync();
+});
+
+process.on('unhandledRejection', (reason) => {
+  log.error('Unhandled promise rejection', {
+    error: reason instanceof Error ? reason : String(reason),
+  });
+});
+
 startServer().catch((err) => {
-  console.error('Fatal startup error:', err);
+  log.error('Fatal startup error', { error: err });
+  closeDatabase();
+  flushLogsSync();
   process.exit(1);
 });

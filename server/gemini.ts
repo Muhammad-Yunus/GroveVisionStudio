@@ -1,5 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
+import { createLogger } from './logger.ts';
 
+const log = createLogger('gemini');
 let client: GoogleGenAI | null = null;
 
 function getAiClient(): GoogleGenAI | null {
@@ -48,14 +50,27 @@ export async function askVisionStudioAssistant(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  const interaction = await ai.interactions.create({
-    model: 'gemini-4-hydrogen',
-    input: contextBlock,
-    system_instruction: systemInstruction,
-    store: false,
-  });
-
-  return {
-    reply: interaction.output_text?.trim() || 'No response returned by model.',
-  };
+  const startMs = Date.now();
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-4-hydrogen',
+      input: contextBlock,
+      system_instruction: systemInstruction,
+      store: false,
+    });
+    log.info('AI assistant request completed', {
+      durationMs: Date.now() - startMs,
+      promptChars: params.prompt.length,
+      replyChars: interaction.output_text?.length ?? 0,
+    });
+    return {
+      reply: interaction.output_text?.trim() || 'No response returned by model.',
+    };
+  } catch (err) {
+    log.error('AI assistant request failed', {
+      durationMs: Date.now() - startMs,
+      error: err,
+    });
+    throw err;
+  }
 }

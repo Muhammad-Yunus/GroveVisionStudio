@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { eq, desc, inArray } from 'drizzle-orm';
 import * as schema from '../src/db/schema.ts';
+import { createLogger } from './logger.ts';
 import type {
   ProjectRecord,
   DatasetRecord,
@@ -12,6 +13,8 @@ import type {
   FirmwareBuildRecord,
   YoloBox,
 } from '../src/types/studio.ts';
+
+const log = createLogger('db');
 
 let sqliteClient: Database.Database | null = null;
 let sqliteDb: BetterSQLite3Database<typeof schema> | null = null;
@@ -32,14 +35,34 @@ function getDb(): BetterSQLite3Database<typeof schema> {
   return sqliteDb;
 }
 
+function renameColumnIfExists(
+  db: Database.Database,
+  table: string,
+  oldCol: string,
+  newCol: string,
+): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  const hasOld = cols.some((c) => c.name === oldCol);
+  const hasNew = cols.some((c) => c.name === newCol);
+  if (hasOld && !hasNew) {
+    db.exec(`ALTER TABLE ${table} RENAME COLUMN ${oldCol} TO ${newCol}`);
+    return true;
+  }
+  return false;
+}
+
 export async function initDatabase(): Promise<{ sqliteConnected: boolean }> {
+  const startMs = Date.now();
   const dbPath = resolveSqlitePath();
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
   sqliteClient = new Database(dbPath);
   sqliteClient.pragma('journal_mode = WAL');
+  sqliteClient.pragma('synchronous = NORMAL');
   sqliteClient.pragma('foreign_keys = ON');
   sqliteClient.pragma('busy_timeout = 5000');
+  sqliteClient.pragma('cache_size = -16000');
+  sqliteClient.pragma('temp_store = MEMORY');
 
   sqliteClient.exec(`
     CREATE TABLE IF NOT EXISTS projects (
@@ -66,7 +89,7 @@ export async function initDatabase(): Promise<{ sqliteConnected: boolean }> {
       dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       filename TEXT NOT NULL,
-      rustfs_image_key TEXT NOT NULL,
+      image_key TEXT NOT NULL,
       width INTEGER NOT NULL DEFAULT 240,
       height INTEGER NOT NULL DEFAULT 240,
       split TEXT NOT NULL DEFAULT 'train',
@@ -83,7 +106,7 @@ export async function initDatabase(): Promise<{ sqliteConnected: boolean }> {
       status TEXT NOT NULL DEFAULT 'queued',
       current_epoch INTEGER NOT NULL DEFAULT 0,
       metrics TEXT NOT NULL,
-      rustfs_tflite_vela_key TEXT,
+      tflite_vela_key TEXT,
       logs TEXT NOT NULL,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
@@ -94,9 +117,9 @@ export async function initDatabase(): Promise<{ sqliteConnected: boolean }> {
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       source_ino TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'queued',
-      rustfs_bootloader_key TEXT,
-      rustfs_partitions_key TEXT,
-      rustfs_app_bin_key TEXT,
+      bootloader_key TEXT,
+      partitions_key TEXT,
+      app_bin_key TEXT,
       flash_size_bytes INTEGER,
       compiler_log TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL
@@ -109,20 +132,62 @@ export async function initDatabase(): Promise<{ sqliteConnected: boolean }> {
     CREATE INDEX IF NOT EXISTS idx_builds_project ON firmware_builds(project_id);
   `);
 
+  // Seamlessly migrate existing RustFS-named columns in-place without losing local data
+  const migratedColumns: string[] = [];
+  const migrations: Array<[string, string, string]> = [
+    ['dataset_samples', 'rustfs_image_key', 'image_key'],
+    ['training_jobs', 'rustfs_tflite_vela_key', 'tflite_vela_key'],
+    ['firmware_builds', 'rustfs_bootloader_key', 'bootloader_key'],
+    ['firmware_builds', 'rustfs_partitions_key', 'partitions_key'],
+    ['firmware_builds', 'rustfs_app_bin_key', 'app_bin_key'],
+  ];
+  for (const [table, oldCol, newCol] of migrations) {
+    if (renameColumnIfExists(sqliteClient, table, oldCol, newCol)) {
+      migratedColumns.push(`${table}.${oldCol}->${newCol}`);
+    }
+  }
+  if (migratedColumns.length > 0) {
+    log.info('Migrated legacy storage column names in SQLite', { migratedColumns });
+  }
+
   sqliteDb = drizzle(sqliteClient, { schema });
   sqliteReady = true;
 
-  await sqliteDb
+  const staleJobs = await sqliteDb
     .update(schema.trainingJobs)
     .set({ status: 'failed', updatedAt: new Date() })
-    .where(inArray(schema.trainingJobs.status, ['queued', 'running', 'compiling_vela']));
+    .where(inArray(schema.trainingJobs.status, ['queued', 'running', 'compiling_vela']))
+    .returning({ id: schema.trainingJobs.id });
 
-  await sqliteDb
+  const staleBuilds = await sqliteDb
     .update(schema.firmwareBuilds)
     .set({ status: 'failed' })
-    .where(inArray(schema.firmwareBuilds.status, ['queued', 'compiling']));
+    .where(inArray(schema.firmwareBuilds.status, ['queued', 'compiling']))
+    .returning({ id: schema.firmwareBuilds.id });
+
+  log.info('SQLite database initialized', {
+    dbPath,
+    durationMs: Date.now() - startMs,
+    recoveredStaleJobs: staleJobs.length,
+    recoveredStaleBuilds: staleBuilds.length,
+  });
 
   return { sqliteConnected: true };
+}
+
+export function closeDatabase(): void {
+  if (!sqliteClient) return;
+  try {
+    sqliteClient.pragma('wal_checkpoint(PASSIVE)');
+    sqliteClient.close();
+    log.info('SQLite database closed cleanly');
+  } catch (err) {
+    log.warn('Error closing SQLite database', { error: err });
+  } finally {
+    sqliteClient = null;
+    sqliteDb = null;
+    sqliteReady = false;
+  }
 }
 
 export function isSqliteConnected(): boolean {
@@ -188,6 +253,15 @@ export async function upsertProject(project: ProjectRecord): Promise<ProjectReco
   return { ...project, updatedAt: now.toISOString() };
 }
 
+export async function deleteProject(id: string): Promise<boolean> {
+  const db = getDb();
+  const rows = await db
+    .delete(schema.projects)
+    .where(eq(schema.projects.id, id))
+    .returning({ id: schema.projects.id });
+  return rows.length > 0;
+}
+
 export async function listDatasetsByProject(projectId: string): Promise<DatasetRecord[]> {
   const db = getDb();
   const dsRows = await db
@@ -215,8 +289,8 @@ export async function listDatasetsByProject(projectId: string): Promise<DatasetR
         datasetId: s.datasetId,
         projectId: s.projectId,
         filename: s.filename,
-        rustfsImageKey: s.rustfsImageKey,
-        imageUrl: `/api/storage/object?key=${encodeURIComponent(s.rustfsImageKey)}`,
+        imageKey: s.imageKey,
+        imageUrl: `/api/storage/object?key=${encodeURIComponent(s.imageKey)}`,
         width: s.width,
         height: s.height,
         split: s.split === 'val' ? 'val' : 'train',
@@ -224,6 +298,38 @@ export async function listDatasetsByProject(projectId: string): Promise<DatasetR
         createdAt: s.createdAt.toISOString(),
       })),
   }));
+}
+
+export async function getDatasetWithSamples(datasetId: string): Promise<DatasetRecord | null> {
+  const db = getDb();
+  const dsRows = await db.select().from(schema.datasets).where(eq(schema.datasets.id, datasetId));
+  const ds = dsRows[0];
+  if (!ds) return null;
+  const sampleRows = await db
+    .select()
+    .from(schema.datasetSamples)
+    .where(eq(schema.datasetSamples.datasetId, datasetId))
+    .orderBy(desc(schema.datasetSamples.createdAt));
+  return {
+    id: ds.id,
+    projectId: ds.projectId,
+    name: ds.name,
+    classNames: ds.classNames,
+    createdAt: ds.createdAt.toISOString(),
+    samples: sampleRows.map((s) => ({
+      id: s.id,
+      datasetId: s.datasetId,
+      projectId: s.projectId,
+      filename: s.filename,
+      imageKey: s.imageKey,
+      imageUrl: `/api/storage/object?key=${encodeURIComponent(s.imageKey)}`,
+      width: s.width,
+      height: s.height,
+      split: s.split === 'val' ? 'val' : 'train',
+      yoloAnnotations: s.yoloAnnotations,
+      createdAt: s.createdAt.toISOString(),
+    })),
+  };
 }
 
 export async function upsertDataset(dataset: DatasetRecord): Promise<DatasetRecord> {
@@ -254,7 +360,7 @@ export async function addDatasetSample(sample: DatasetSampleRecord): Promise<Dat
     datasetId: sample.datasetId,
     projectId: sample.projectId,
     filename: sample.filename,
-    rustfsImageKey: sample.rustfsImageKey,
+    imageKey: sample.imageKey,
     width: sample.width,
     height: sample.height,
     split: sample.split,
@@ -268,7 +374,7 @@ export async function updateSampleAnnotations(
   sampleId: string,
   yoloAnnotations: YoloBox[],
   split?: 'train' | 'val',
-): Promise<boolean> {
+): Promise<{ datasetId: string; projectId: string } | null> {
   const db = getDb();
   const rows = await db
     .update(schema.datasetSamples)
@@ -277,17 +383,26 @@ export async function updateSampleAnnotations(
       ...(split ? { split } : {}),
     })
     .where(eq(schema.datasetSamples.id, sampleId))
-    .returning({ id: schema.datasetSamples.id });
-  return rows.length > 0;
+    .returning({
+      datasetId: schema.datasetSamples.datasetId,
+      projectId: schema.datasetSamples.projectId,
+    });
+  return rows[0] ?? null;
 }
 
-export async function deleteDatasetSample(sampleId: string): Promise<string | null> {
+export async function deleteDatasetSample(
+  sampleId: string,
+): Promise<{ imageKey: string; datasetId: string; projectId: string } | null> {
   const db = getDb();
   const rows = await db
     .delete(schema.datasetSamples)
     .where(eq(schema.datasetSamples.id, sampleId))
-    .returning({ rustfsImageKey: schema.datasetSamples.rustfsImageKey });
-  return rows[0]?.rustfsImageKey ?? null;
+    .returning({
+      imageKey: schema.datasetSamples.imageKey,
+      datasetId: schema.datasetSamples.datasetId,
+      projectId: schema.datasetSamples.projectId,
+    });
+  return rows[0] ?? null;
 }
 
 export async function createTrainingJob(job: TrainingJobRecord): Promise<TrainingJobRecord> {
@@ -302,7 +417,7 @@ export async function createTrainingJob(job: TrainingJobRecord): Promise<Trainin
     status: job.status,
     currentEpoch: job.currentEpoch,
     metrics: job.metrics,
-    rustfsTfliteVelaKey: job.rustfsTfliteVelaKey,
+    tfliteVelaKey: job.tfliteVelaKey,
     logs: job.logs,
     createdAt: now,
     updatedAt: now,
@@ -315,7 +430,7 @@ export async function updateTrainingJob(
   patch: Partial<
     Pick<
       TrainingJobRecord,
-      'status' | 'currentEpoch' | 'metrics' | 'rustfsTfliteVelaKey' | 'logs'
+      'status' | 'currentEpoch' | 'metrics' | 'tfliteVelaKey' | 'logs'
     >
   >,
 ): Promise<void> {
@@ -346,7 +461,7 @@ export async function getTrainingJob(jobId: string): Promise<TrainingJobRecord |
     status: r.status as TrainingJobRecord['status'],
     currentEpoch: r.currentEpoch,
     metrics: r.metrics,
-    rustfsTfliteVelaKey: r.rustfsTfliteVelaKey,
+    tfliteVelaKey: r.tfliteVelaKey,
     logs: r.logs,
     createdAt: r.createdAt.toISOString(),
     updatedAt: r.updatedAt.toISOString(),
@@ -369,7 +484,7 @@ export async function listTrainingJobsByProject(projectId: string): Promise<Trai
     status: r.status as TrainingJobRecord['status'],
     currentEpoch: r.currentEpoch,
     metrics: r.metrics,
-    rustfsTfliteVelaKey: r.rustfsTfliteVelaKey,
+    tfliteVelaKey: r.tfliteVelaKey,
     logs: r.logs,
     createdAt: r.createdAt.toISOString(),
     updatedAt: r.updatedAt.toISOString(),
@@ -383,9 +498,9 @@ export async function createFirmwareBuild(build: FirmwareBuildRecord): Promise<F
     projectId: build.projectId,
     sourceIno: build.sourceIno,
     status: build.status,
-    rustfsBootloaderKey: build.rustfsBootloaderKey,
-    rustfsPartitionsKey: build.rustfsPartitionsKey,
-    rustfsAppBinKey: build.rustfsAppBinKey,
+    bootloaderKey: build.bootloaderKey,
+    partitionsKey: build.partitionsKey,
+    appBinKey: build.appBinKey,
     flashSizeBytes: build.flashSizeBytes,
     compilerLog: build.compilerLog,
     createdAt: new Date(build.createdAt),
@@ -399,9 +514,9 @@ export async function updateFirmwareBuild(
     Pick<
       FirmwareBuildRecord,
       | 'status'
-      | 'rustfsBootloaderKey'
-      | 'rustfsPartitionsKey'
-      | 'rustfsAppBinKey'
+      | 'bootloaderKey'
+      | 'partitionsKey'
+      | 'appBinKey'
       | 'flashSizeBytes'
       | 'compilerLog'
     >
@@ -427,9 +542,9 @@ export async function getFirmwareBuild(buildId: string): Promise<FirmwareBuildRe
     projectId: r.projectId,
     sourceIno: r.sourceIno,
     status: r.status as FirmwareBuildRecord['status'],
-    rustfsBootloaderKey: r.rustfsBootloaderKey,
-    rustfsPartitionsKey: r.rustfsPartitionsKey,
-    rustfsAppBinKey: r.rustfsAppBinKey,
+    bootloaderKey: r.bootloaderKey,
+    partitionsKey: r.partitionsKey,
+    appBinKey: r.appBinKey,
     flashSizeBytes: r.flashSizeBytes ?? undefined,
     compilerLog: r.compilerLog,
     createdAt: r.createdAt.toISOString(),
@@ -448,9 +563,9 @@ export async function listFirmwareBuildsByProject(projectId: string): Promise<Fi
     projectId: r.projectId,
     sourceIno: r.sourceIno,
     status: r.status as FirmwareBuildRecord['status'],
-    rustfsBootloaderKey: r.rustfsBootloaderKey,
-    rustfsPartitionsKey: r.rustfsPartitionsKey,
-    rustfsAppBinKey: r.rustfsAppBinKey,
+    bootloaderKey: r.bootloaderKey,
+    partitionsKey: r.partitionsKey,
+    appBinKey: r.appBinKey,
     flashSizeBytes: r.flashSizeBytes ?? undefined,
     compilerLog: r.compilerLog,
     createdAt: r.createdAt.toISOString(),

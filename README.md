@@ -11,7 +11,7 @@
 [![SSCMA & Vela](https://img.shields.io/badge/Edge%20ML-Seeed%20SSCMA%20%2B%20Ethos--U55%20Vela-107C10?style=flat-square)](https://github.com/Seeed-Studio/ModelAssistant)
 [![Colab T4 Runtime](https://img.shields.io/badge/Runtime-Google%20Colab%20T4%20%2B%20ngrok-F9AB00?style=flat-square&logo=googlecolab&logoColor=white)](./Grove_Vision_Studio_Colab_Runtime.ipynb)
 [![SQLite + Drizzle](https://img.shields.io/badge/DB-SQLite%20%2B%20Drizzle%20ORM-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://orm.drizzle.team/)
-[![RustFS S3](https://img.shields.io/badge/Storage-RustFS%20S3-D97706?style=flat-square)](https://rustfs.com/)
+[![Local Project Storage](https://img.shields.io/badge/Storage-Local%20Project%20Folders-D97706?style=flat-square)](./.data/projects)
 
 ---
 
@@ -62,7 +62,7 @@ grove-vision-studio/
 ├── server/                                  # Express backend services & Python ML worker
 │   ├── db.ts                                # SQLite (better-sqlite3) + Drizzle ORM
 │   ├── gemini.ts                            # Server-side @google/genai assistant integration
-│   ├── storage.ts                           # RustFS S3-compatible client (strict, 503 if unconfigured)
+│   ├── storage.ts                           # 1:1 local project-folder storage (atomic writes + safe paths)
 │   └── workers/
 │       └── train_sscma.py                   # Real SSCMA training, pruning, TFLite INT8 & Vela compiler
 ├── src/                                     # React 19 + TypeScript + Fluent UI v9 frontend
@@ -91,7 +91,7 @@ grove-vision-studio/
 ├── Grove_Vision_Studio_Colab_Runtime.ipynb  # One-click Google Colab T4 + ngrok deployment notebook
 ├── colab_setup.sh                           # Shell provisioning script (Cloudflare Tunnel / Colab)
 ├── server.ts                                # Express + Vite dev/prod server + SSE build/train streams
-├── .env.example                             # Database, RustFS, Gemini & toolchain env template
+├── .env.example                             # SQLite, local PROJECTS_DIR, Gemini & toolchain env template
 ├── .gitignore                               # Excludes node_modules, dist, .env, .data, local assets
 ├── package.json
 ├── tsconfig.json
@@ -122,7 +122,7 @@ flowchart LR
 
     subgraph Persistence["Persistence Layer"]
         DB[("SQLite\nDrizzle ORM")]
-        S3[("RustFS S3\nDatasets · .tflite · .bin")]
+        S3[("Project Folders\n./.data/projects/<id>/")]
     end
 
     subgraph Hardware["Edge Hardware over USB"]
@@ -144,8 +144,8 @@ flowchart LR
 
 ### Runtime Flow
 1. **Graph -> Firmware**: Editing nodes or choosing a preset in `NodeFlowEditor` deterministically updates the C++17 Arduino sketch (`arduinoGenerator.ts`) and synchronizes UART/I2C pin mappings on `DeviceDigitalTwin`.
-2. **Firmware Compile & Flash**: Clicking **Deploy & Flash** sends the `.ino` source to `POST /api/firmware/compile`, compiles via `arduino-cli` (`esp32:esp32:XIAO_ESP32S3`), streams build logs over SSE, stores `bootloader.bin` / `partitions.bin` / `sketch.ino.bin` in RustFS, and flashes the XIAO ESP32S3 directly from Chrome/Edge via `esptool-js`.
-3. **Training & Vela Compilation**: Annotated COCO samples are persisted to SQLite + RustFS S3, then `train_sscma.py` executes real **ModelAssistant** training, structured pruning, TFLite INT8 quantization, and `vela` NPU compilation (`--accelerator-config ethos-u55-64`). The resulting `*_vela.tflite` is flashed to Grove Vision AI V2 via **XMODEM-1K**.
+2. **Firmware Compile & Flash**: Clicking **Deploy & Flash** sends the `.ino` source to `POST /api/firmware/compile`, compiles via `arduino-cli` (`esp32:esp32:XIAO_ESP32S3`), streams build logs over SSE, stores `bootloader.bin` / `partitions.bin` / `sketch.ino.bin` / `build.log` inside `.data/projects/<projectId>/firmware/builds/<buildId>/`, and flashes the XIAO ESP32S3 directly from Chrome/Edge via `esptool-js`.
+3. **Training & Vela Compilation**: Annotated COCO samples are persisted to SQLite + `.data/projects/<projectId>/datasets/<datasetId>/`, then `train_sscma.py` executes real **ModelAssistant** training, structured pruning, TFLite INT8 quantization, and `vela` NPU compilation (`--accelerator-config ethos-u55-64`). The resulting `*_vela.tflite` is saved in `.data/projects/<projectId>/models/<jobId>/` and flashed to Grove Vision AI V2 via **XMODEM-1K**.
 
 ---
 
@@ -157,7 +157,7 @@ flowchart LR
 | **Visual Editors** | `@xyflow/react` v13 (Node Graph), `@monaco-editor/react` (C++17 Light Theme) |
 | **Hardware Protocols** | WebSerial API, `esptool-js`, custom XMODEM-1K flasher, SSCMA AT Protocol (`AT+INVOKE`, `AT+TSCORE`, `AT+TIOU`) |
 | **Backend Server** | Node.js 22, Express 4, Server-Sent Events (SSE), `tsx`, Vite 8 |
-| **Database & Storage** | SQLite (`better-sqlite3` + Drizzle ORM), RustFS S3 (`@aws-sdk/client-s3`) |
+| **Database & Storage** | SQLite (`better-sqlite3` + Drizzle ORM), 1:1 Local Project Folders (`PROJECTS_DIR`, default `./.data/projects`) |
 | **Edge ML & Firmware** | Seeed-Studio/ModelAssistant (SSCMA), PyTorch, TensorFlow Lite INT8, `ethos-u-vela`, `arduino-cli` |
 | **Optional AI Helper** | Google Gemini (`@google/genai`) server-side proxy |
 
@@ -182,7 +182,7 @@ flowchart LR
    ```bash
    cp .env.example .env
    ```
-   Update `.env` with `SQLITE_DB_PATH` (defaults to `./.data/studio.db`), RustFS S3 credentials (`RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`, `RUSTFS_BUCKET`), and optional `GEMINI_API_KEY`. File upload, build artifact, and training storage endpoints require RustFS S3 to be configured and return HTTP `503` otherwise.
+   Update `.env` if you want to customize `SQLITE_DB_PATH` (defaults to `./.data/studio.db`), `PROJECTS_DIR` (defaults to `./.data/projects`, mirroring every project 1:1 with `project.json`, `firmware/`, `datasets/`, and `models/`), or optional `GEMINI_API_KEY`.
 
 3. **Run in Development Mode**:
    ```bash
@@ -197,6 +197,23 @@ flowchart LR
    NODE_ENV=production npm start
    ```
 
+### Windows PowerShell Setup & Diagnostics
+Run the interactive Windows installer script to check system diagnostics, confirm each missing dependency before installation (Git, Node.js 22 LTS, optional VS 2022 C++ Build Tools, Arduino CLI + `esp32:esp32` + `ArduinoJson` + `Seeed Arduino SSCMA`, optional Python 3.12 + ModelAssistant + Vela), verify `npm install` / `lint` / `build` / SQLite / smoke compile, and capture detailed redacted logs:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup-windows.ps1
+```
+
+Useful flags:
+- `-SkipML`: Skip optional Python / SSCMA / Arm Ethos-U Vela installation (~2–4 GB)
+- `-SkipArduino`: Skip Arduino CLI & ESP32-S3 core installation
+- `-SetupOnly`: Verify and build without launching the server
+- `-StartServer`: Launch the server and poll `/api/health` immediately
+- `-Yes`: Auto-confirm installation prompts (non-interactive mode)
+- `-Port 3000`: Override HTTP server port
+
+All installer logs, PowerShell transcripts, and rotating JSONL runtime server logs are written to `.data/logs/` (secrets redacted automatically).
+
 ---
 
 ## How to Deploy
@@ -208,7 +225,7 @@ flowchart LR
 WebSerial (`navigator.serial`) requires an HTTPS origin when accessed remotely. The included [`Grove_Vision_Studio_Colab_Runtime.ipynb`](Grove_Vision_Studio_Colab_Runtime.ipynb) notebook provisions everything inside a free Google Colab T4 GPU runtime:
 
 1. Click **Open in Colab** above (or upload/clone this repository into Google Colab and select **Runtime -> Change runtime type -> T4 GPU**).
-2. Open **`Grove_Vision_Studio_Colab_Runtime.ipynb`** and set your `NGROK_AUTHTOKEN` (plus optional `SQLITE_DB_PATH`, `RUSTFS_*`, and `GEMINI_API_KEY` values).
+2. Open **`Grove_Vision_Studio_Colab_Runtime.ipynb`** and set your `NGROK_AUTHTOKEN` (plus optional `SQLITE_DB_PATH`, `PROJECTS_DIR`, and `GEMINI_API_KEY` values).
 3. Run the notebook cells sequentially:
    - Installs **Node.js 22 LTS** and runs `NPM_CONFIG_PRODUCTION=false npm install --include=dev --legacy-peer-deps`
    - Installs **`arduino-cli`**, the `esp32:esp32` board core, `ArduinoJson`, and **`Seeed Arduino SSCMA`** (with XIAO ESP32S3 smoke compile)

@@ -43,7 +43,7 @@ export const datasetSamples = sqliteTable('dataset_samples', {
     .notNull()
     .references(() => projects.id, { onDelete: 'cascade' }),
   filename: text('filename').notNull(),
-  rustfsImageKey: text('rustfs_image_key').notNull(),
+  imageKey: text('image_key').notNull(),
   width: integer('width').notNull().default(240),
   height: integer('height').notNull().default(240),
   split: text('split').notNull().default('train'),
@@ -66,7 +66,7 @@ export const trainingJobs = sqliteTable('training_jobs', {
   status: text('status').notNull().default('queued'),
   currentEpoch: integer('current_epoch').notNull().default(0),
   metrics: text('metrics', { mode: 'json' }).$type<TrainingJobRecord['metrics']>().notNull(),
-  rustfsTfliteVelaKey: text('rustfs_tflite_vela_key'),
+  tfliteVelaKey: text('tflite_vela_key'),
   logs: text('logs', { mode: 'json' }).$type<string[]>().notNull(),
   createdAt: integer('created_at', { mode: 'timestamp_ms' })
     .$defaultFn(() => new Date())
@@ -83,9 +83,9 @@ export const firmwareBuilds = sqliteTable('firmware_builds', {
     .references(() => projects.id, { onDelete: 'cascade' }),
   sourceIno: text('source_ino').notNull(),
   status: text('status').notNull().default('queued'),
-  rustfsBootloaderKey: text('rustfs_bootloader_key'),
-  rustfsPartitionsKey: text('rustfs_partitions_key'),
-  rustfsAppBinKey: text('rustfs_app_bin_key'),
+  bootloaderKey: text('bootloader_key'),
+  partitionsKey: text('partitions_key'),
+  appBinKey: text('app_bin_key'),
   flashSizeBytes: integer('flash_size_bytes'),
   compilerLog: text('compiler_log').notNull().default(''),
   createdAt: integer('created_at', { mode: 'timestamp_ms' })

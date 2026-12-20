@@ -109,7 +109,7 @@ export interface DatasetSampleRecord {
   datasetId: string;
   projectId: string;
   filename: string;
-  rustfsImageKey: string;
+  imageKey: string;
   imageUrl: string;
   width: number;
   height: number;
@@ -164,7 +164,7 @@ export interface TrainingJobRecord {
     estimatedLatencyMs: number;
     velaOptimized: boolean;
   };
-  rustfsTfliteVelaKey: string | null;
+  tfliteVelaKey: string | null;
   logs: string[];
   createdAt: string;
   updatedAt: string;
@@ -175,9 +175,9 @@ export interface FirmwareBuildRecord {
   projectId: string;
   sourceIno: string;
   status: 'queued' | 'compiling' | 'succeeded' | 'failed';
-  rustfsBootloaderKey: string | null;
-  rustfsPartitionsKey: string | null;
-  rustfsAppBinKey: string | null;
+  bootloaderKey: string | null;
+  partitionsKey: string | null;
+  appBinKey: string | null;
   flashSizeBytes?: number;
   compilerLog: string;
   createdAt: string;
@@ -233,7 +233,8 @@ export interface SscmaInferencePayload {
 
 export interface EnvironmentCapabilities {
   sqliteConnected: boolean;
-  rustfsConfigured: boolean;
+  storageReady: boolean;
+  projectsRoot: string;
   arduinoCliAvailable: boolean;
   colabGpuAvailable: boolean;
   gpuName: string | null;

@@ -926,10 +926,10 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!activeJob?.rustfsTfliteVelaKey || xmodemProgress.active}
+                  disabled={!activeJob?.tfliteVelaKey || xmodemProgress.active}
                   onClick={() => {
-                    if (activeJob?.rustfsTfliteVelaKey) {
-                      void onFlashVelaModel({ modelKey: activeJob.rustfsTfliteVelaKey });
+                    if (activeJob?.tfliteVelaKey) {
+                      void onFlashVelaModel({ modelKey: activeJob.tfliteVelaKey });
                     }
                   }}
                   className="flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium disabled:opacity-50 whitespace-nowrap"
@@ -955,14 +955,14 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
               </div>
             )}
 
-            {activeJob?.rustfsTfliteVelaKey ? (
+            {activeJob?.tfliteVelaKey ? (
               <div className="space-y-2">
                 <div className="flex items-center justify-between p-3 rounded border border-[#E1DFDD] bg-[#FAF9F8] text-[12px]">
                   <div className="flex items-center gap-2">
                     <Cpu className="w-4 h-4 text-[#0078D4]" />
                     <div>
                       <div className="font-mono-tabular font-medium text-[#201F1E]">
-                        {activeJob.rustfsTfliteVelaKey}
+                        {activeJob.tfliteVelaKey}
                       </div>
                       <div className="text-[11px] text-[#605E5C] font-mono-tabular">
                         SRAM: {activeJob.metrics.npuSramKb ? `${activeJob.metrics.npuSramKb} KB / 512 KB` : '—'} ·
@@ -971,7 +971,7 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                     </div>
                   </div>
                   <a
-                    href={`/api/storage/object?key=${encodeURIComponent(activeJob.rustfsTfliteVelaKey)}`}
+                    href={`/api/storage/object?key=${encodeURIComponent(activeJob.tfliteVelaKey)}`}
                     download="model_int8_vela.tflite"
                     className="flex items-center gap-1 px-2.5 py-1 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] text-[#201F1E]"
                   >
