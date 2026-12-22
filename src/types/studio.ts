@@ -64,6 +64,27 @@ export interface StudioNodeData extends Record<string, unknown> {
   previewImageUrl?: string;
 }
 
+export type EdgeSignalType =
+  | 'csi_frame'
+  | 'sscma_stream'
+  | 'detections'
+  | 'tracks'
+  | 'trigger'
+  | 'network'
+  | 'data';
+
+export interface SerializedGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle?: string | null;
+  targetHandle?: string | null;
+  label?: string;
+  signalType?: EdgeSignalType;
+  enabled?: boolean;
+  notes?: string;
+}
+
 export interface SerializedGraph {
   nodes: Array<{
     id: string;
@@ -71,13 +92,58 @@ export interface SerializedGraph {
     position: { x: number; y: number };
     data: StudioNodeData;
   }>;
-  edges: Array<{
-    id: string;
-    source: string;
-    target: string;
-    sourceHandle?: string | null;
-    targetHandle?: string | null;
-  }>;
+  edges: SerializedGraphEdge[];
+}
+
+export type GraphActionProposal =
+  | {
+      type: 'add_node';
+      id?: string;
+      kind: StudioNodeKind;
+      title?: string;
+      params?: Record<string, string | number | boolean>;
+      position?: { x: number; y: number };
+    }
+  | {
+      type: 'update_node_params';
+      nodeId: string;
+      params: Record<string, string | number | boolean>;
+    }
+  | {
+      type: 'remove_node';
+      nodeId: string;
+    }
+  | {
+      type: 'add_edge';
+      source: string;
+      target: string;
+      label?: string;
+      signalType?: EdgeSignalType;
+    }
+  | {
+      type: 'remove_edge';
+      edgeId?: string;
+      source?: string;
+      target?: string;
+    }
+  | {
+      type: 'set_edge_enabled';
+      edgeId: string;
+      enabled: boolean;
+    };
+
+export interface AiChatTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface AiDryRunResult {
+  applied: number;
+  skipped: string[];
+  resultingValid: boolean;
+  resultingProblems: string[];
+  newProblems: string[];
+  resolvedProblems: string[];
 }
 
 export interface ProjectRecord {
@@ -88,6 +154,23 @@ export interface ProjectRecord {
   nodeGraph: SerializedGraph;
   generatedIno: string;
   updatedAt: string;
+}
+
+export interface ProjectVersionSummary {
+  id: string;
+  projectId: string;
+  label: string;
+  notes: string;
+  preset: string;
+  nodeCount: number;
+  edgeCount: number;
+  createdAt: string;
+}
+
+export interface ProjectVersionRecord extends ProjectVersionSummary {
+  hardwareConfig: HardwareConfig;
+  nodeGraph: SerializedGraph;
+  generatedIno: string;
 }
 
 export interface YoloBox {
@@ -165,6 +248,7 @@ export interface TrainingJobRecord {
     velaOptimized: boolean;
   };
   tfliteVelaKey: string | null;
+  classNames?: string[];
   logs: string[];
   createdAt: string;
   updatedAt: string;
@@ -229,6 +313,22 @@ export interface SscmaInferencePayload {
     resolution?: [number, number];
     count?: number;
   };
+}
+
+export interface DeviceModelInfo {
+  id?: number;
+  type?: number;
+  address?: number;
+  size?: number;
+  name?: string;
+  version?: string;
+  category?: string;
+  algorithm?: string;
+  modelType?: string;
+  description?: string;
+  classes: string[];
+  hasInfoMetadata: boolean;
+  updatedAt: string;
 }
 
 export interface EnvironmentCapabilities {

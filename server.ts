@@ -6,6 +6,7 @@ import path from 'path';
 import { execFileSync, spawn } from 'child_process';
 import crypto from 'crypto';
 import multer from 'multer';
+import JSZip from 'jszip';
 import { createServer as createViteServer } from 'vite';
 import {
   initDatabase,
@@ -15,12 +16,17 @@ import {
   getProject,
   upsertProject,
   deleteProject,
+  listProjectVersions,
+  getProjectVersion,
+  createProjectVersion,
+  deleteProjectVersion,
   listDatasetsByProject,
   getDatasetWithSamples,
   upsertDataset,
   addDatasetSample,
   updateSampleAnnotations,
   deleteDatasetSample,
+  deleteEmptyDatasetClass,
   createTrainingJob,
   updateTrainingJob,
   getTrainingJob,
@@ -220,7 +226,8 @@ function getRequestId(res: Response): string {
 
 // SSE subscriber pools + short-lived event history keyed by channel (e.g., `build:<id>` or `train:<id>`)
 const sseChannels = new Map<string, Set<Response>>();
-const sseHistory = new Map<string, Array<{ event: string; data: unknown }>>();
+const sseHistory = new Map<string, Array<{ seq: number; event: string; data: unknown }>>();
+const sseChannelSeq = new Map<string, number>();
 
 function detectImageMime(buffer: Buffer): 'image/jpeg' | 'image/png' | 'image/webp' | null {
   if (buffer.byteLength < 12) return null;
@@ -249,20 +256,24 @@ function detectImageMime(buffer: Buffer): 'image/jpeg' | 'image/png' | 'image/we
 }
 
 function broadcastSse(channel: string, event: string, data: unknown): void {
+  const seq = (sseChannelSeq.get(channel) ?? 0) + 1;
+  sseChannelSeq.set(channel, seq);
+
   const hist = sseHistory.get(channel) ?? [];
-  hist.push({ event, data });
+  hist.push({ seq, event, data });
   if (hist.length > 250) hist.shift();
   sseHistory.set(channel, hist);
 
   if (event === 'done') {
     setTimeout(() => {
       sseHistory.delete(channel);
-    }, 5 * 60 * 1000).unref();
+      sseChannelSeq.delete(channel);
+    }, 10 * 60 * 1000).unref();
   }
 
   const clients = sseChannels.get(channel);
   if (!clients || clients.size === 0) return;
-  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  const payload = `id: ${seq}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of Array.from(clients)) {
     try {
       if (res.writableEnded || res.destroyed) {
@@ -362,37 +373,71 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // SSE stream subscription (replays buffered events if emitted before EventSource connected)
+  // SSE stream subscription (replays missed buffered events using Last-Event-ID and sends keep-alive pings)
   app.get('/api/events/:channel', (req, res) => {
     const channel = String(req.params.channel || '');
     if (!/^[a-zA-Z0-9:_-]{1,96}$/.test(channel)) {
       res.status(400).json({ error: 'Invalid channel' });
       return;
     }
+
+    // Disable idle timeouts for long-running training & Vela compilation streams
+    req.setTimeout(0);
+    res.setTimeout(0);
+    req.socket?.setTimeout(0);
+    req.socket?.setNoDelay(true);
+    req.socket?.setKeepAlive(true, 15_000);
+
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
 
     if (!sseChannels.has(channel)) {
       sseChannels.set(channel, new Set());
     }
     sseChannels.get(channel)!.add(res);
+
+    const lastEventIdRaw = req.header('last-event-id') || (typeof req.query.since === 'string' ? req.query.since : '');
+    const lastSeq = Number.parseInt(lastEventIdRaw, 10);
+    const replayAfter = Number.isFinite(lastSeq) && lastSeq > 0 ? lastSeq : 0;
+
     try {
-      res.write(`event: ready\ndata: ${JSON.stringify({ channel })}\n\n`);
+      res.write(`retry: 2000\nevent: ready\ndata: ${JSON.stringify({ channel })}\n\n`);
       const buffered = sseHistory.get(channel);
       if (buffered && buffered.length > 0) {
         for (const item of buffered) {
-          res.write(`event: ${item.event}\ndata: ${JSON.stringify(item.data)}\n\n`);
+          if (item.seq > replayAfter) {
+            res.write(`id: ${item.seq}\nevent: ${item.event}\ndata: ${JSON.stringify(item.data)}\n\n`);
+          }
         }
       }
     } catch {
       sseChannels.get(channel)?.delete(res);
     }
 
-    req.on('close', () => {
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(heartbeat);
+        sseChannels.get(channel)?.delete(res);
+        return;
+      }
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        sseChannels.get(channel)?.delete(res);
+      }
+    }, 15_000);
+    heartbeat.unref?.();
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
       sseChannels.get(channel)?.delete(res);
-    });
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
   });
 
   // Projects CRUD
@@ -459,6 +504,170 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Project Version History (named snapshots stored in SQLite)
+  const MAX_VERSIONS_PER_PROJECT = 100;
+  const MAX_SNAPSHOT_NODES = 200;
+  const MAX_SNAPSHOT_EDGES = 400;
+  const MAX_SNAPSHOT_INO_BYTES = 512 * 1024;
+
+  app.get('/api/projects/:projectId/versions', async (req, res) => {
+    const requestId = getRequestId(res);
+    try {
+      const projectId = assertSafeId(req.params.projectId, 'project id');
+      const versions = await listProjectVersions(projectId);
+      res.json({ versions });
+    } catch (err) {
+      log.warn('Failed to list project versions', { requestId, projectId: req.params.projectId, error: err });
+      res.status(400).json({ error: (err as Error).message, requestId });
+    }
+  });
+
+  app.get('/api/projects/:projectId/versions/:versionId', async (req, res) => {
+    const requestId = getRequestId(res);
+    try {
+      const projectId = assertSafeId(req.params.projectId, 'project id');
+      const versionId = assertSafeId(req.params.versionId, 'version id');
+      const version = await getProjectVersion(projectId, versionId);
+      if (!version) {
+        log.warn('Requested project version not found', { requestId, projectId, versionId });
+        res.status(404).json({ error: 'Version not found', requestId });
+        return;
+      }
+      log.info('Loaded project version snapshot', {
+        requestId,
+        projectId,
+        versionId,
+        label: version.label,
+        nodeCount: version.nodeCount,
+        edgeCount: version.edgeCount,
+      });
+      res.json({ version });
+    } catch (err) {
+      log.error('Failed to load project version', {
+        requestId,
+        projectId: req.params.projectId,
+        versionId: req.params.versionId,
+        error: err,
+      });
+      res.status(400).json({ error: (err as Error).message, requestId });
+    }
+  });
+
+  app.post('/api/projects/:projectId/versions', async (req, res) => {
+    const requestId = getRequestId(res);
+    try {
+      const projectId = assertSafeId(req.params.projectId, 'project id');
+      const exists = await getProject(projectId);
+      if (!exists) {
+        log.warn('Cannot create version snapshot: parent project missing', { requestId, projectId });
+        res.status(404).json({ error: 'Save project before creating a version snapshot.', requestId });
+        return;
+      }
+      const existingVersions = await listProjectVersions(projectId);
+      if (existingVersions.length >= MAX_VERSIONS_PER_PROJECT) {
+        log.warn('Version snapshot cap reached', {
+          requestId,
+          projectId,
+          currentCount: existingVersions.length,
+          cap: MAX_VERSIONS_PER_PROJECT,
+        });
+        res.status(409).json({
+          error: `Maximum of ${MAX_VERSIONS_PER_PROJECT} saved versions reached. Delete older versions first.`,
+          requestId,
+        });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        label?: unknown;
+        notes?: unknown;
+        preset?: unknown;
+        hardwareConfig?: unknown;
+        nodeGraph?: { nodes?: unknown; edges?: unknown };
+        generatedIno?: unknown;
+      };
+      const label = String(body.label ?? '').trim().slice(0, 100);
+      if (!label) {
+        res.status(400).json({ error: 'Version label is required.', requestId });
+        return;
+      }
+      const nodeGraph = body.nodeGraph;
+      const hwValid =
+        Boolean(body.hardwareConfig) &&
+        typeof body.hardwareConfig === 'object' &&
+        !Array.isArray(body.hardwareConfig);
+      if (
+        !nodeGraph ||
+        !Array.isArray(nodeGraph.nodes) ||
+        !Array.isArray(nodeGraph.edges) ||
+        !hwValid ||
+        typeof body.generatedIno !== 'string'
+      ) {
+        log.warn('Rejected malformed version snapshot payload', { requestId, projectId, label });
+        res.status(400).json({ error: 'Missing or invalid snapshot fields.', requestId });
+        return;
+      }
+      if (nodeGraph.nodes.length > MAX_SNAPSHOT_NODES || nodeGraph.edges.length > MAX_SNAPSHOT_EDGES) {
+        res.status(413).json({
+          error: `Snapshot exceeds limits (max ${MAX_SNAPSHOT_NODES} blocks, ${MAX_SNAPSHOT_EDGES} wires).`,
+          requestId,
+        });
+        return;
+      }
+      if (Buffer.byteLength(body.generatedIno, 'utf8') > MAX_SNAPSHOT_INO_BYTES) {
+        res.status(413).json({
+          error: 'Arduino sketch exceeds maximum snapshot size (512 KB).',
+          requestId,
+        });
+        return;
+      }
+      const id = `ver_${crypto.randomBytes(6).toString('hex')}`;
+      const summary = await createProjectVersion({
+        id,
+        projectId,
+        label,
+        notes: String(body.notes ?? '').trim().slice(0, 500),
+        preset: String(body.preset ?? exists.preset ?? 'YOLO-Swift').slice(0, 64),
+        hardwareConfig: body.hardwareConfig as ProjectRecord['hardwareConfig'],
+        nodeGraph: nodeGraph as ProjectRecord['nodeGraph'],
+        generatedIno: body.generatedIno,
+        createdAt: new Date().toISOString(),
+      });
+      log.info('Saved project version via API', { requestId, projectId, versionId: id, label });
+      res.status(201).json({ version: summary });
+    } catch (err) {
+      log.error('Failed to save project version', {
+        requestId,
+        projectId: req.params.projectId,
+        error: err,
+      });
+      res.status(500).json({ error: (err as Error).message, requestId });
+    }
+  });
+
+  app.delete('/api/projects/:projectId/versions/:versionId', async (req, res) => {
+    const requestId = getRequestId(res);
+    try {
+      const projectId = assertSafeId(req.params.projectId, 'project id');
+      const versionId = assertSafeId(req.params.versionId, 'version id');
+      const deleted = await deleteProjectVersion(projectId, versionId);
+      if (!deleted) {
+        log.warn('Delete target project version not found', { requestId, projectId, versionId });
+        res.status(404).json({ error: 'Version not found', requestId });
+        return;
+      }
+      log.info('Deleted project version via API', { requestId, projectId, versionId });
+      res.json({ ok: true });
+    } catch (err) {
+      log.error('Failed to delete project version', {
+        requestId,
+        projectId: req.params.projectId,
+        versionId: req.params.versionId,
+        error: err,
+      });
+      res.status(400).json({ error: (err as Error).message, requestId });
+    }
+  });
+
   app.get('/api/projects/:projectId/files', async (req, res) => {
     try {
       const projectId = assertSafeId(req.params.projectId, 'project id');
@@ -514,6 +723,27 @@ async function startServer(): Promise<void> {
       const fullDataset = (await getDatasetWithSamples(id)) ?? saved;
       syncDatasetManifest(fullDataset);
       res.json({ dataset: saved });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/datasets/:id/classes/:classIndex', async (req, res) => {
+    try {
+      const id = assertSafeId(req.params.id, 'dataset id');
+      const rawIdx = String(req.params.classIndex ?? '');
+      if (!/^\d+$/.test(rawIdx)) {
+        res.status(400).json({ error: 'Invalid class index' });
+        return;
+      }
+      const classIndex = Number.parseInt(rawIdx, 10);
+      const result = await deleteEmptyDatasetClass(id, classIndex);
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      syncDatasetManifest(result.dataset);
+      res.json({ dataset: result.dataset });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -677,6 +907,163 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Export dataset images + COCO JSON + YOLO labels as ZIP (for Roboflow / CVAT / external annotation)
+  app.get('/api/datasets/:datasetId/export', async (req, res) => {
+    try {
+      const datasetId = assertSafeId(req.params.datasetId, 'dataset id');
+      const dataset = await getDatasetWithSamples(datasetId);
+      if (!dataset) {
+        res.status(404).json({ error: `Dataset '${datasetId}' not found` });
+        return;
+      }
+      const samples = dataset.samples ?? [];
+      if (samples.length === 0) {
+        res.status(400).json({ error: 'Dataset has no images to export yet.' });
+        return;
+      }
+
+      const zip = new JSZip();
+      const imagesFolder = zip.folder('images');
+      const yoloFolder = zip.folder('yolo_labels');
+      if (!imagesFolder || !yoloFolder) {
+        throw new Error('Failed to initialize ZIP archive folders');
+      }
+
+      const categories = dataset.classNames.map((name, idx) => ({
+        id: idx,
+        name,
+        supercategory: 'object',
+      }));
+      const cocoImages: Array<{ id: number; file_name: string; width: number; height: number }> = [];
+      const cocoAnnotations: Array<{
+        id: number;
+        image_id: number;
+        category_id: number;
+        bbox: [number, number, number, number];
+        area: number;
+        iscrowd: number;
+      }> = [];
+
+      const usedNames = new Set<string>();
+      let annId = 1;
+      let exportedCount = 0;
+
+      for (const sample of samples) {
+        const obj = await getObject(sample.imageKey);
+        if (!obj) continue;
+
+        const rawBase = path.basename(sample.filename || `${sample.id}.jpg`).replace(/[^a-zA-Z0-9._-]/g, '_');
+        let fileName = rawBase || `${sample.id}.jpg`;
+        if (usedNames.has(fileName.toLowerCase())) {
+          const ext = path.extname(fileName) || '.jpg';
+          const stem = fileName.slice(0, fileName.length - ext.length) || 'img';
+          fileName = `${stem}_${sample.id.slice(-6)}${ext}`;
+        }
+        usedNames.add(fileName.toLowerCase());
+
+        imagesFolder.file(fileName, obj.buffer);
+        exportedCount += 1;
+
+        const imgW = sample.width > 0 ? sample.width : 240;
+        const imgH = sample.height > 0 ? sample.height : 240;
+        cocoImages.push({
+          id: exportedCount,
+          file_name: fileName,
+          width: imgW,
+          height: imgH,
+        });
+
+        const yoloLines: string[] = [];
+        for (const box of sample.yoloAnnotations ?? []) {
+          const clsId =
+            box.classId >= 0 && box.classId < dataset.classNames.length ? box.classId : 0;
+          const cx = Math.max(0, Math.min(1, Number(box.x)));
+          const cy = Math.max(0, Math.min(1, Number(box.y)));
+          const nw = Math.max(0.001, Math.min(1, Number(box.w)));
+          const nh = Math.max(0.001, Math.min(1, Number(box.h)));
+
+          yoloLines.push(`${clsId} ${cx.toFixed(6)} ${cy.toFixed(6)} ${nw.toFixed(6)} ${nh.toFixed(6)}`);
+
+          const bw = Math.max(1, nw * imgW);
+          const bh = Math.max(1, nh * imgH);
+          const xmin = Math.max(0, Math.min(imgW - 1, cx * imgW - bw / 2));
+          const ymin = Math.max(0, Math.min(imgH - 1, cy * imgH - bh / 2));
+          const clampedW = Math.max(1, Math.min(bw, imgW - xmin));
+          const clampedH = Math.max(1, Math.min(bh, imgH - ymin));
+
+          cocoAnnotations.push({
+            id: annId++,
+            image_id: exportedCount,
+            category_id: clsId,
+            bbox: [
+              Number(xmin.toFixed(2)),
+              Number(ymin.toFixed(2)),
+              Number(clampedW.toFixed(2)),
+              Number(clampedH.toFixed(2)),
+            ],
+            area: Number((clampedW * clampedH).toFixed(2)),
+            iscrowd: 0,
+          });
+        }
+
+        const ext = path.extname(fileName);
+        const stem = ext ? fileName.slice(0, -ext.length) : fileName;
+        yoloFolder.file(`${stem}.txt`, yoloLines.join('\n'));
+      }
+
+      if (exportedCount === 0) {
+        res.status(404).json({ error: 'No sample image files were found in local project storage.' });
+        return;
+      }
+
+      imagesFolder.file(
+        '_annotations.coco.json',
+        JSON.stringify(
+          {
+            images: cocoImages,
+            annotations: cocoAnnotations,
+            categories,
+          },
+          null,
+          2,
+        ),
+      );
+      yoloFolder.file('classes.txt', dataset.classNames.join('\n'));
+      zip.file(
+        'README.txt',
+        [
+          'Grove Vision Studio — Exported Dataset Archive',
+          `Dataset: ${dataset.name} (${exportedCount} images, ${cocoAnnotations.length} boxes)`,
+          `Classes (${dataset.classNames.length}): ${dataset.classNames.join(', ')}`,
+          '',
+          'Folder contents:',
+          '  images/                        Raw captured/uploaded images + _annotations.coco.json',
+          '  yolo_labels/                   Normalized YOLO .txt labels (class_id cx cy w h) + classes.txt',
+          '',
+          'Roboflow / External Annotation guide:',
+          '  1. Upload the images/ folder into Roboflow (existing boxes load automatically from _annotations.coco.json).',
+          '  2. Run Auto-Label / manual bounding box annotation. Keep 10-20% empty background images with NO boxes.',
+          '  3. Export format for Seeed-Studio/ModelAssistant (Swift-YOLO):',
+          '       - COCO JSON: [x_min, y_min, width, height] in pixels (_annotations.coco.json, 0-based category_id)',
+          '       - Or YOLOv5 PyTorch (.txt): "class_id cx cy w h" normalized 0.0-1.0',
+          '     Note: Do NOT use rotated/OBB or polygon-only labels — Swift-YOLO expects axis-aligned bounding boxes.',
+        ].join('\n'),
+      );
+
+      const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+      const safeName =
+        dataset.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || dataset.id;
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}_dataset.zip"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(zipBuf);
+    } catch (err) {
+      const status = err instanceof StorageUnavailableError ? err.statusCode : 400;
+      res.status(status).json({ error: (err as Error).message });
+    }
+  });
+
   // Local Project Folder File Retrieval (datasets, Vela .tflite models, firmware .bin files)
   app.get('/api/storage/object', async (req, res) => {
     try {
@@ -768,7 +1155,7 @@ async function startServer(): Promise<void> {
             'info',
           );
           pushLog(
-            '  arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:PartitionScheme=default_8MB --output-dir build_out',
+            '  arduino-cli compile --verbose --fqbn esp32:esp32:XIAO_ESP32S3:PartitionScheme=default_8MB --output-dir build_out',
             'info',
           );
           await updateFirmwareBuild(buildId, {
@@ -780,12 +1167,28 @@ async function startServer(): Promise<void> {
           return;
         }
 
+        const compileStartedAt = Date.now();
+        const formatElapsed = (ms: number): string => {
+          const totalSec = Math.max(0, Math.round(ms / 1000));
+          const mins = Math.floor(totalSec / 60);
+          const secs = totalSec % 60;
+          return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+        };
+        const isErrorLine = (line: string): boolean =>
+          /\b(fatal error:|error:|undefined reference|exit status \d|compilation terminated|no such file|could not|failed)\b/i.test(
+            line,
+          ) && !/\b(warning:|note:)\b/i.test(line);
+
         const runArduinoCompile = (fqbn: string): Promise<{ code: number | null; stderrText: string }> =>
           new Promise((resolve) => {
-            pushLog(`[arduino-cli] Compiling sketch for board ${fqbn}...`);
+            const stepStartedAt = Date.now();
+            let lastOutputAt = Date.now();
+            let emittedLines = 0;
+
+            pushLog(`[arduino-cli] Compiling sketch (--verbose) for board ${fqbn}...`);
             const proc = spawn(
               arduinoCliBin,
-              ['compile', '--fqbn', fqbn, '--output-dir', buildOutDir, sketchFolder],
+              ['compile', '--verbose', '--fqbn', fqbn, '--output-dir', buildOutDir, sketchFolder],
               { shell: false },
             );
             activeChildProcs.add(proc);
@@ -801,31 +1204,47 @@ async function startServer(): Promise<void> {
             }, ARDUINO_COMPILE_TIMEOUT_MS);
             timeoutHandle.unref();
 
+            const heartbeatHandle = setInterval(() => {
+              if (settled) return;
+              if (Date.now() - lastOutputAt >= 15_000) {
+                pushLog(
+                  `[arduino-cli] Still compiling... (${formatElapsed(Date.now() - stepStartedAt)} elapsed, ${emittedLines} log lines)`,
+                  'info',
+                );
+              }
+            }, 15_000);
+            heartbeatHandle.unref();
+
             let outBuf = '';
             let errBuf = '';
             let fullErr = '';
             let settled = false;
 
-            const flushLines = (buf: string, level: 'info' | 'error'): string => {
+            const flushLines = (buf: string, isStderr: boolean): string => {
               const parts = buf.split(/\r?\n/);
               const rest = parts.pop() ?? '';
               for (const line of parts) {
-                if (line.trim()) pushLog(line, level);
+                if (line.trim()) {
+                  emittedLines++;
+                  lastOutputAt = Date.now();
+                  pushLog(line, isStderr && isErrorLine(line) ? 'error' : 'info');
+                }
               }
               return rest;
             };
 
             proc.stdout.on('data', (chunk: Buffer) => {
-              outBuf = flushLines(outBuf + chunk.toString('utf8'), 'info');
+              outBuf = flushLines(outBuf + chunk.toString('utf8'), false);
             });
             proc.stderr.on('data', (chunk: Buffer) => {
               const str = chunk.toString('utf8');
               fullErr += str;
-              errBuf = flushLines(errBuf + str, 'error');
+              errBuf = flushLines(errBuf + str, true);
             });
 
             proc.on('error', (spawnErr) => {
               clearTimeout(timeoutHandle);
+              clearInterval(heartbeatHandle);
               activeChildProcs.delete(proc);
               if (settled) return;
               settled = true;
@@ -836,11 +1255,16 @@ async function startServer(): Promise<void> {
 
             proc.on('close', (code) => {
               clearTimeout(timeoutHandle);
+              clearInterval(heartbeatHandle);
               activeChildProcs.delete(proc);
               if (settled) return;
               settled = true;
               if (outBuf.trim()) pushLog(outBuf.trim(), 'info');
-              if (errBuf.trim()) pushLog(errBuf.trim(), 'error');
+              if (errBuf.trim()) pushLog(errBuf.trim(), isErrorLine(errBuf) ? 'error' : 'info');
+              pushLog(
+                `[arduino-cli] Compiler exited with code ${code ?? 'unknown'} after ${formatElapsed(Date.now() - stepStartedAt)} (${emittedLines} lines).`,
+                code === 0 ? 'info' : 'error',
+              );
               log.info('arduino-cli finished', { buildId, fqbn, exitCode: code });
               resolve({ code, stderrText: fullErr });
             });
@@ -950,7 +1374,7 @@ async function startServer(): Promise<void> {
         );
 
         pushLog(
-          `[arduino-cli] Build successful! sketch.ino.bin (${appSize} bytes) saved to ${appKey} for WebSerial esptool-js flash.`,
+          `[arduino-cli] Build successful in ${formatElapsed(Date.now() - compileStartedAt)}! sketch.ino.bin (${appSize} bytes) saved to ${appKey} for WebSerial esptool-js flash.`,
           'success',
         );
         await updateFirmwareBuild(buildId, {
@@ -1091,6 +1515,7 @@ async function startServer(): Promise<void> {
           velaOptimized: false,
         },
         tfliteVelaKey: null,
+        classNames: [...dataset.classNames],
         logs: [],
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -1191,6 +1616,9 @@ async function startServer(): Promise<void> {
         const venvBinDir = path.dirname(pythonBin);
         const workerEnv = {
           ...process.env,
+          PYTHONUNBUFFERED: '1',
+          PYTHONUTF8: '1',
+          PYTHONIOENCODING: 'utf-8',
           PATH: venvBinDir !== '.' ? `${venvBinDir}${path.delimiter}${process.env.PATH || ''}` : process.env.PATH,
         };
         const proc = spawn(pythonBin, workerArgs, { shell: false, env: workerEnv });
@@ -1421,25 +1849,79 @@ async function startServer(): Promise<void> {
   });
 
   // AI Assistant endpoint (Server-side Gemini Interactions API)
+  const MAX_AI_PROMPT_CHARS = 8000;
   app.post('/api/ai/assist', async (req, res) => {
+    const requestId = getRequestId(res);
+    const startMs = Date.now();
     try {
-      const { prompt, currentIno, hardwareSummary } = req.body as {
-        prompt?: string;
-        currentIno?: string;
-        hardwareSummary?: string;
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        prompt?: unknown;
+        currentIno?: unknown;
+        hardwareSummary?: unknown;
+        knowledgeGraph?: unknown;
+        history?: unknown;
       };
-      if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
-        res.status(400).json({ error: 'Prompt is required' });
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+      if (!prompt) {
+        res.status(400).json({ error: 'Prompt is required', requestId });
         return;
       }
+      if (prompt.length > MAX_AI_PROMPT_CHARS) {
+        res.status(413).json({
+          error: `Prompt exceeds maximum length (${MAX_AI_PROMPT_CHARS} characters).`,
+          requestId,
+        });
+        return;
+      }
+      const safeHistory = Array.isArray(body.history)
+        ? body.history
+            .filter(
+              (h): h is { role: 'user' | 'assistant'; text: string } =>
+                Boolean(h) &&
+                typeof h === 'object' &&
+                ((h as { role?: unknown }).role === 'user' ||
+                  (h as { role?: unknown }).role === 'assistant') &&
+                typeof (h as { text?: unknown }).text === 'string' &&
+                String((h as { text?: unknown }).text).trim().length > 0,
+            )
+            .slice(-10)
+            .map((h) => ({ role: h.role, text: h.text.slice(0, 1200) }))
+        : undefined;
+      const safeKnowledgeGraph =
+        body.knowledgeGraph &&
+        typeof body.knowledgeGraph === 'object' &&
+        !Array.isArray(body.knowledgeGraph)
+          ? (body.knowledgeGraph as Record<string, unknown>)
+          : undefined;
       const result = await askVisionStudioAssistant({
-        prompt: prompt.trim(),
-        currentIno,
-        hardwareSummary,
+        prompt,
+        currentIno: typeof body.currentIno === 'string' ? body.currentIno : undefined,
+        hardwareSummary: typeof body.hardwareSummary === 'string' ? body.hardwareSummary : undefined,
+        knowledgeGraph: safeKnowledgeGraph,
+        history: safeHistory,
+        requestId,
+      });
+      log.info('AI assist route succeeded', {
+        requestId,
+        durationMs: Date.now() - startMs,
+        hasGraph: Boolean(safeKnowledgeGraph),
+        historyTurns: safeHistory?.length ?? 0,
       });
       res.json(result);
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      const msg = (err as Error).message || 'AI Assistant request failed.';
+      const status = msg.includes('timed out')
+        ? 504
+        : msg.includes('GEMINI_API_KEY')
+          ? 503
+          : 500;
+      log.error('AI assist route failed', {
+        requestId,
+        status,
+        durationMs: Date.now() - startMs,
+        error: err,
+      });
+      res.status(status).json({ error: msg, requestId });
     }
   });
 

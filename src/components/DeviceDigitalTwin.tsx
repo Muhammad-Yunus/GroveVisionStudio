@@ -2,10 +2,10 @@ import React, { useMemo, useState } from 'react';
 import { FlipHorizontal2, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
 import type { HardwareConfig, SerializedGraph } from '../types/studio';
 
-const OV5647_FRONT_IMG = '/assets/aistudio/IMG_29e6fd52-9fd9-4c39-a6ad-04fb082b654d_feffd882.jpg';
-const OV5647_BACK_IMG = '/assets/aistudio/S244422c78f024597aff16646c07be39aG.jpg_480x480q75.jpg__2ac304c5.webp';
-const GROVE_VISION_V2_IMG = '/assets/aistudio/IMG_ec2f7f94-fc7e-4214-98ab-4caba4645875_a6f7137b.jpg';
-const XIAO_ESP32S3_IMG = '/assets/aistudio/IMG_10fd9cc2-3d14-41a8-bef3-08e005b7a1f4_a3cd2d4a.jpg';
+const OV5647_FRONT_IMG = '/hardware/ov5647-front.jpg';
+const OV5647_BACK_IMG = '/hardware/ov5647-back.webp';
+const GROVE_VISION_V2_IMG = '/hardware/grove-vision-v2.jpg';
+const XIAO_ESP32S3_IMG = '/hardware/xiao-esp32s3.jpg';
 
 interface DeviceDigitalTwinProps {
   config: HardwareConfig;
@@ -205,7 +205,7 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
   selectedPin,
   onSelectPin,
 }) => {
-  const [side, setSide] = useState<'front' | 'back'>('back');
+  const [side, setSide] = useState<'front' | 'back'>('front');
   const [zoom, setZoom] = useState(1);
 
   const { activePeripherals, gpioUsageMap } = useMemo(() => {

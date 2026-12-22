@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Grove Vision Studio — Safe, Interactive Windows PowerShell Setup & Verification Script.
+    Grove Vision Studio - Safe, Interactive Windows PowerShell Setup & Verification Script.
 
 .DESCRIPTION
     Checks all required build and runtime dependencies (Node.js >= 20, npm, Git, optional Visual Studio
@@ -78,12 +78,58 @@ New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 $Timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $LogFile   = Join-Path $LogDir "install-windows-$Timestamp.log"
 $TranscriptFile = Join-Path $LogDir "install-windows-$Timestamp-transcript.log"
+$ManifestFile   = Join-Path $DataDir 'install-manifest.json'
 
 $script:StepResults = New-Object System.Collections.Generic.List[object]
 $script:TranscriptStarted = $false
 $script:FatalError = $null
 
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Record-ManifestItem {
+    param(
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][ValidateSet('winget', 'arduino-core', 'arduino-lib', 'dir', 'user-path')][string]$Kind,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Target
+    )
+    try {
+        $items = New-Object System.Collections.Generic.List[object]
+        if (Test-Path -LiteralPath $ManifestFile) {
+            $raw = [System.IO.File]::ReadAllText($ManifestFile, $script:Utf8NoBom)
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $existing = $raw | ConvertFrom-Json
+                if ($existing -and $existing.PSObject.Properties['items'] -and $existing.items) {
+                    foreach ($it in @($existing.items)) {
+                        if ($it -and $it.PSObject.Properties['id'] -and $it.id -ne $Id) {
+                            $items.Add($it) | Out-Null
+                        }
+                    }
+                }
+            }
+        }
+        $items.Add([PSCustomObject]@{
+            id                = $Id
+            kind              = $Kind
+            name              = $Name
+            target            = $Target
+            installedByScript = $true
+            installedAt       = (Get-Date).ToString('o')
+        }) | Out-Null
+
+        $manifest = [PSCustomObject]@{
+            schemaVersion = 1
+            updatedAt     = (Get-Date).ToString('o')
+            appDir        = $AppDir
+            items         = $items.ToArray()
+        }
+        $json = $manifest | ConvertTo-Json -Depth 6
+        [System.IO.File]::WriteAllText($ManifestFile, $json, $script:Utf8NoBom)
+        Write-Log -Level 'DEBUG' -Message "Recorded ownership in install manifest: $Id"
+    } catch {
+        Write-Log -Level 'WARN' -Message "Could not update install manifest ($Id): $($_.Exception.Message)"
+    }
+}
 
 function Redact-Text {
     param([string]$Text)
@@ -231,13 +277,10 @@ function Invoke-LoggedCommand {
             Set-Location -LiteralPath $WorkingDirectory
             $ErrorActionPreference = 'Continue'
             $global:LASTEXITCODE = 0
-            $output = @(& $FilePath @Arguments 2>&1)
-            $lastExitVar = Get-Variable -Name LASTEXITCODE -ErrorAction SilentlyContinue
-            $exitCode = if ($lastExitVar -and $null -ne $lastExitVar.Value) { [int]$lastExitVar.Value } else { 0 }
-            foreach ($item in $output) {
-                if ($null -eq $item) { continue }
-                $line = "$item"
-                if ($item -is [System.Management.Automation.ErrorRecord]) {
+            & $FilePath @Arguments 2>&1 | ForEach-Object {
+                if ($null -eq $_) { return }
+                $line = "$_"
+                if ($_ -is [System.Management.Automation.ErrorRecord]) {
                     $errLines.Add($line) | Out-Null
                 } else {
                     $outLines.Add($line) | Out-Null
@@ -248,10 +291,15 @@ function Invoke-LoggedCommand {
                     Write-Host ("  | " + $safeLine) -ForegroundColor DarkGray
                 }
             }
+            $lastExitVar = Get-Variable -Name LASTEXITCODE -ErrorAction SilentlyContinue
+            $exitCode = if ($lastExitVar -and $null -ne $lastExitVar.Value) { [int]$lastExitVar.Value } else { 0 }
         } catch {
             $errMsg = $_.Exception.Message
             $errLines.Add($errMsg) | Out-Null
             Append-LogLine -Line ("  | [EXCEPTION] " + (Redact-Text $errMsg))
+            if (-not $QuietOutput) {
+                Write-Host ("  | [EXCEPTION] " + (Redact-Text $errMsg)) -ForegroundColor Red
+            }
             $exitCode = -1
         } finally {
             $ErrorActionPreference = $prevEap
@@ -259,7 +307,12 @@ function Invoke-LoggedCommand {
             $sw.Stop()
         }
 
-        Write-Log -Level 'DEBUG' -Message "Command exited with code $exitCode in $([math]::Round($sw.Elapsed.TotalSeconds, 2))s"
+        $elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 2)
+        if ($elapsedSec -ge 15) {
+            Write-Log -Level 'INFO' -Message "Command finished (exit=$exitCode) in ${elapsedSec}s"
+        } else {
+            Write-Log -Level 'DEBUG' -Message "Command exited with code $exitCode in ${elapsedSec}s"
+        }
 
         if ($exitCode -eq 0) {
             return [PSCustomObject]@{
@@ -357,7 +410,7 @@ function Find-PythonBin {
 
     $best = $null
     foreach ($cand in $candidates) {
-        $checkArgs = @($cand.Args) + @('-c', 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}|{sys.executable}")')
+        $checkArgs = @($cand.Args) + @('-c', 'import sys; print(str(sys.version_info[0])+chr(46)+str(sys.version_info[1])+chr(46)+str(sys.version_info[2])+chr(124)+sys.executable)')
         $res = Invoke-LoggedCommand -FilePath $cand.Exe -Arguments $checkArgs -AllowFailure -QuietOutput
         if ($res.Success -and $res.Stdout -match '^(\d+)\.(\d+)\.(\d+)\|(.+)$') {
             $maj = [int]$Matches[1]
@@ -428,7 +481,7 @@ try {
 try {
     Write-Host ''
     Write-Host '================================================================' -ForegroundColor Cyan
-    Write-Host '  Grove Vision Studio — Windows PowerShell Setup & Diagnostics  ' -ForegroundColor Cyan
+    Write-Host '  Grove Vision Studio - Windows PowerShell Setup & Diagnostics  ' -ForegroundColor Cyan
     Write-Host '================================================================' -ForegroundColor Cyan
 
     if (-not (Test-Path (Join-Path $AppDir 'package.json')) -or -not (Test-Path (Join-Path $AppDir 'server.ts'))) {
@@ -461,7 +514,8 @@ try {
         Add-StepResult -Component 'Git' -Status 'OK' -Details $gitVer
     } else {
         if ($HasWinget -and (Confirm-Install -ItemName 'Git for Windows (Git.Git)' -Reason 'Required to install Arduino libraries from GitHub and clone Seeed-Studio/ModelAssistant (SSCMA).' -Method 'winget install --id Git.Git -e --source winget')) {
-            Invoke-LoggedCommand -FilePath 'winget' -Arguments @('install', '--id', 'Git.Git', '-e', '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements') -Retries 2
+            Invoke-LoggedCommand -FilePath 'winget' -Arguments @('install', '--id', 'Git.Git', '-e', '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements') -Retries 2 | Out-Null
+            Record-ManifestItem -Id 'winget:Git.Git' -Kind 'winget' -Name 'Git for Windows' -Target 'Git.Git'
             Refresh-SessionPath
             if (-not (Test-CommandAvailable 'git')) {
                 throw "Git installation completed, but 'git' is still not in PATH. Restart PowerShell and re-run this script."
@@ -508,7 +562,8 @@ try {
         if (-not $approved) {
             throw "Node.js >= 20 is required to continue. Re-run after installing Node.js 22 LTS."
         }
-        Invoke-LoggedCommand -FilePath 'winget' -Arguments @('install', '--id', 'OpenJS.NodeJS.LTS', '-e', '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements') -Retries 2
+        Invoke-LoggedCommand -FilePath 'winget' -Arguments @('install', '--id', 'OpenJS.NodeJS.LTS', '-e', '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements') -Retries 2 | Out-Null
+        Record-ManifestItem -Id 'winget:OpenJS.NodeJS.LTS' -Kind 'winget' -Name 'Node.js 22 LTS' -Target 'OpenJS.NodeJS.LTS'
         Refresh-SessionPath
         if (-not (Test-CommandAvailable 'node')) {
             throw "Node.js installation completed, but 'node' is not yet visible in PATH. Open a new PowerShell window and re-run."
@@ -547,11 +602,43 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $AppDir '.data') -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $AppDir '.data\projects') -Force | Out-Null
 
-    $env:NPM_CONFIG_PRODUCTION = 'false'
+    Remove-Item Env:NPM_CONFIG_PRODUCTION -ErrorAction SilentlyContinue
     $npmRes = Invoke-LoggedCommand -FilePath 'npm.cmd' -Arguments @('install', '--include=dev', '--legacy-peer-deps', '--no-fund') -Retries 2 -AllowFailure
     if (-not $npmRes.Success) {
-        Write-Log -Level 'WARN' -Message 'npm install failed on first attempt. Checking if native C++ build tools are needed for better-sqlite3...'
-        if (($npmRes.Stdout + $npmRes.Stderr) -match 'node-gyp|MSBuild|better-sqlite3|Visual Studio|cl\.exe') {
+        $npmCombined = "$($npmRes.Stdout)`n$($npmRes.Stderr)"
+        if ($npmCombined -match 'A complete log of this run can be found in:\s*(.+?\.log)') {
+            $npmDebugLog = $Matches[1].Trim()
+            if (Test-Path -LiteralPath $npmDebugLog) {
+                Write-Log -Level 'WARN' -Message "Tail of npm debug log ($npmDebugLog):"
+                Get-Content -LiteralPath $npmDebugLog -Tail 35 -ErrorAction SilentlyContinue | ForEach-Object {
+                    Append-LogLine -Line ("  | [npm-debug] " + (Redact-Text $_))
+                }
+            }
+        }
+
+        if ($npmCombined -match 'Invalid Version|Cannot read properties of null|ENOTEMPTY|lockfile|ERR_INVALID_ARG') {
+            Write-Log -Level 'WARN' -Message 'Detected stale/corrupted package-lock.json or node_modules state (common after dependency updates on npm 10).'
+            $lockPath = Join-Path $AppDir 'package-lock.json'
+            $nmPath = Join-Path $AppDir 'node_modules'
+            if (Confirm-Install `
+                -ItemName 'Clean Reinstall (remove stale package-lock.json & node_modules)' `
+                -Reason 'Fixes npm "Invalid Version" lockfile mismatch after dependency changes. Your .env and .data/ project files will NOT be touched.' `
+                -Method "Remove-Item package-lock.json, node_modules -> npm install --include=dev --legacy-peer-deps --no-fund") {
+                if (Test-Path -LiteralPath $lockPath) {
+                    Remove-Item -LiteralPath $lockPath -Force
+                    Write-Log -Level 'INFO' -Message "Removed stale $lockPath"
+                }
+                if (Test-Path -LiteralPath $nmPath) {
+                    Remove-Item -LiteralPath $nmPath -Recurse -Force
+                    Write-Log -Level 'INFO' -Message "Removed stale $nmPath"
+                }
+                $npmRes = Invoke-LoggedCommand -FilePath 'npm.cmd' -Arguments @('install', '--include=dev', '--legacy-peer-deps', '--no-fund') -Retries 2 -AllowFailure
+                $npmCombined = "$($npmRes.Stdout)`n$($npmRes.Stderr)"
+            }
+        }
+
+        if (-not $npmRes.Success -and ($npmCombined -match 'node-gyp|MSBuild|better-sqlite3|Visual Studio|cl\.exe')) {
+            Write-Log -Level 'WARN' -Message 'Native compilation error detected. Checking if C++ Build Tools are needed for better-sqlite3...'
             if (-not $vsPath -and $HasWinget -and (Confirm-Install `
                 -ItemName 'Visual Studio 2022 Build Tools (Desktop C++)' `
                 -Reason 'Needed to compile native Node addon better-sqlite3 on this Windows architecture.' `
@@ -560,41 +647,48 @@ try {
                     'install', '--id', 'Microsoft.VisualStudio.2022.BuildTools', '-e', '--source', 'winget',
                     '--accept-source-agreements', '--accept-package-agreements',
                     '--override', '--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
-                )
+                ) | Out-Null
+                Record-ManifestItem -Id 'winget:Microsoft.VisualStudio.2022.BuildTools' -Kind 'winget' -Name 'Visual Studio 2022 Build Tools (Desktop C++)' -Target 'Microsoft.VisualStudio.2022.BuildTools'
                 Refresh-SessionPath
-                $npmRes = Invoke-LoggedCommand -FilePath 'npm.cmd' -Arguments @('install', '--include=dev', '--legacy-peer-deps', '--no-fund') -Retries 2
+                $npmRes = Invoke-LoggedCommand -FilePath 'npm.cmd' -Arguments @('install', '--include=dev', '--legacy-peer-deps', '--no-fund') -Retries 2 -AllowFailure
             } else {
                 throw "npm install failed due to native compilation error. Check log: $LogFile"
             }
-        } else {
+        }
+
+        if (-not $npmRes.Success) {
             throw "npm install failed (exit=$($npmRes.ExitCode)). Check log: $LogFile"
         }
     }
     Write-Log -Level 'OK' -Message 'npm install succeeded.'
 
     # Verify core CLI tools
-    $tsxVer = (Invoke-LoggedCommand -FilePath 'npx.cmd' -Arguments @('tsx', '--version') -QuietOutput).Stdout.Trim()
-    $viteVer = (Invoke-LoggedCommand -FilePath 'npx.cmd' -Arguments @('vite', '--version') -QuietOutput).Stdout.Trim()
+    $tsxVer = ((Invoke-LoggedCommand -FilePath 'npx.cmd' -Arguments @('tsx', '--version') -QuietOutput).Stdout -replace '\r?\n', ' | ').Trim()
+    $viteVer = ((Invoke-LoggedCommand -FilePath 'npx.cmd' -Arguments @('vite', '--version') -QuietOutput).Stdout -replace '\r?\n', ' | ').Trim()
     Write-Log -Level 'OK' -Message "Verified runtimes: tsx=$tsxVer | vite=$viteVer"
 
     # Run npm run lint & npm run build
     Write-Log -Level 'INFO' -Message 'Running TypeScript check (npm run lint)...'
-    Invoke-LoggedCommand -FilePath 'npm.cmd' -Arguments @('run', 'lint')
+    Invoke-LoggedCommand -FilePath 'npm.cmd' -Arguments @('run', 'lint') | Out-Null
     Write-Log -Level 'INFO' -Message 'Running production Vite build (npm run build)...'
-    Invoke-LoggedCommand -FilePath 'npm.cmd' -Arguments @('run', 'build')
+    Invoke-LoggedCommand -FilePath 'npm.cmd' -Arguments @('run', 'build') | Out-Null
 
     $distIndex = Join-Path $AppDir 'dist\index.html'
     if (-not (Test-Path $distIndex)) {
         throw "Production build finished without creating dist\index.html."
     }
 
-    # Verify better-sqlite3 native module loads cleanly
+    # Verify better-sqlite3 native module loads cleanly (single quotes only for PS 5.1 safety)
     Write-Log -Level 'INFO' -Message 'Verifying SQLite native addon (better-sqlite3)...'
     $sqliteCheck = Invoke-LoggedCommand -FilePath 'node' -Arguments @(
-        '-e', 'const D = require("better-sqlite3"); const db = new D(":memory:"); console.log(db.prepare("SELECT 1 AS ok").get().ok); db.close();'
+        '-e', 'const D = require(''better-sqlite3''); const db = new D('':memory:''); console.log(db.prepare(''SELECT 1 AS ok'').get().ok); db.close();'
     ) -AllowFailure -QuietOutput
     if (-not $sqliteCheck.Success -or $sqliteCheck.Stdout.Trim() -ne '1') {
-        throw "better-sqlite3 native module check failed. See log: $LogFile"
+        $sqliteErrDetail = ("$($sqliteCheck.Stderr)`n$($sqliteCheck.Stdout)").Trim()
+        if ($sqliteErrDetail) {
+            Write-Log -Level 'ERROR' -Message "better-sqlite3 probe output: $sqliteErrDetail"
+        }
+        throw "better-sqlite3 native module check failed (exit=$($sqliteCheck.ExitCode)). See log: $LogFile"
     }
     Write-Log -Level 'OK' -Message 'better-sqlite3, TypeScript lint, and Vite dist/index.html verified.'
     Add-StepResult -Component 'App Dependencies & Build' -Status 'OK' -Details "tsx=$tsxVer, vite=$viteVer, dist OK, SQLite OK"
@@ -619,7 +713,9 @@ try {
                     $wgRes = Invoke-LoggedCommand -FilePath 'winget' -Arguments @('install', '--id', 'ArduinoSA.CLI', '-e', '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements') -Retries 2 -AllowFailure
                     Refresh-SessionPath
                     $ArduinoCliPath = Find-ArduinoCli
-                    if (-not $wgRes.Success -or -not $ArduinoCliPath) {
+                    if ($wgRes.Success -and $ArduinoCliPath) {
+                        Record-ManifestItem -Id 'winget:ArduinoSA.CLI' -Kind 'winget' -Name 'Arduino CLI' -Target 'ArduinoSA.CLI'
+                    } elseif (-not $wgRes.Success -or -not $ArduinoCliPath) {
                         Write-Log -Level 'WARN' -Message 'winget install for ArduinoSA.CLI did not locate binary; falling back to official Arduino download...'
                     }
                 }
@@ -633,6 +729,8 @@ try {
                     Expand-Archive -Path $zipPath -DestinationPath $targetDir -Force
                     Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
                     Add-UserPathEntry -DirPath $targetDir
+                    Record-ManifestItem -Id 'dir:arduino-cli-portable' -Kind 'dir' -Name 'Arduino CLI (Portable Zip)' -Target $targetDir
+                    Record-ManifestItem -Id 'user-path:arduino-cli' -Kind 'user-path' -Name 'User PATH entry for Arduino CLI' -Target $targetDir
                     $ArduinoCliPath = Find-ArduinoCli
                 }
                 if (-not $ArduinoCliPath) {
@@ -653,9 +751,9 @@ try {
             if (-not $cfgCheck.Success) {
                 Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('config', 'init') -AllowFailure -QuietOutput | Out-Null
             }
-            Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('config', 'set', 'board_manager.additional_urls', 'https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json') -QuietOutput
-            Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('config', 'set', 'network.connection_timeout', '600s') -QuietOutput
-            Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('config', 'set', 'library.enable_unsafe_install', 'true') -QuietOutput
+            Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('config', 'set', 'board_manager.additional_urls', 'https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json') -QuietOutput | Out-Null
+            Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('config', 'set', 'network.connection_timeout', '600s') -QuietOutput | Out-Null
+            Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('config', 'set', 'library.enable_unsafe_install', 'true') -QuietOutput | Out-Null
 
             # Check esp32:esp32 core
             $coreList = (Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('core', 'list') -AllowFailure -QuietOutput).Stdout
@@ -664,8 +762,10 @@ try {
                     -ItemName 'ESP32 Arduino Core (esp32:esp32)' `
                     -Reason 'Required to compile firmware for Seeed Studio XIAO ESP32S3.' `
                     -Method 'arduino-cli core update-index && arduino-cli core install esp32:esp32') {
-                    Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('core', 'update-index') -Retries 3
-                    Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('core', 'install', 'esp32:esp32') -Retries 2
+                    Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('core', 'update-index') -Retries 3 | Out-Null
+                    Write-Log -Level 'INFO' -Message 'Downloading & extracting esp32:esp32 core (~1-1.5 GB). This can take several minutes on Windows; streaming live output below...'
+                    Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('core', 'install', 'esp32:esp32') -Retries 2 | Out-Null
+                    Record-ManifestItem -Id 'arduino-core:esp32:esp32' -Kind 'arduino-core' -Name 'ESP32 Arduino Core (esp32:esp32)' -Target 'esp32:esp32'
                 }
             } else {
                 Write-Log -Level 'OK' -Message 'ESP32 core (esp32:esp32) already installed.'
@@ -675,7 +775,8 @@ try {
             $libList = (Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('lib', 'list') -AllowFailure -QuietOutput).Stdout
             if ($libList -notmatch 'ArduinoJson') {
                 if (Confirm-Install -ItemName 'ArduinoJson library' -Reason 'Required for JSON telemetry & HTTP webhook serialization in generated sketches.' -Method 'arduino-cli lib install "ArduinoJson"') {
-                    Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('lib', 'install', 'ArduinoJson') -Retries 3
+                    Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('lib', 'install', 'ArduinoJson') -Retries 3 | Out-Null
+                    Record-ManifestItem -Id 'arduino-lib:ArduinoJson' -Kind 'arduino-lib' -Name 'ArduinoJson library' -Target 'ArduinoJson'
                 }
             } else {
                 Write-Log -Level 'OK' -Message 'Library ArduinoJson already installed.'
@@ -686,8 +787,9 @@ try {
                     $sscmaLibRes = Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('lib', 'install', 'Seeed Arduino SSCMA') -AllowFailure
                     if (-not $sscmaLibRes.Success) {
                         Write-Log -Level 'WARN' -Message 'Registry lookup failed; installing Seeed_Arduino_SSCMA directly from GitHub...'
-                        Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('lib', 'install', '--git-url', 'https://github.com/Seeed-Studio/Seeed_Arduino_SSCMA.git') -Retries 2
+                        Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('lib', 'install', '--git-url', 'https://github.com/Seeed-Studio/Seeed_Arduino_SSCMA.git') -Retries 2 | Out-Null
                     }
+                    Record-ManifestItem -Id 'arduino-lib:Seeed Arduino SSCMA' -Kind 'arduino-lib' -Name 'Seeed Arduino SSCMA library' -Target 'Seeed Arduino SSCMA'
                 }
             } else {
                 Write-Log -Level 'OK' -Message 'Library Seeed Arduino SSCMA already installed.'
@@ -713,7 +815,7 @@ void loop() {}
                     Set-Content -Path (Join-Path $smokeDir 'smoke_xiao.ino') -Value $smokeSketch -Encoding ASCII
                     $compRes = Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('compile', '--fqbn', 'esp32:esp32:XIAO_ESP32S3:PartitionScheme=default_8MB', '--output-dir', $smokeOut, $smokeDir) -AllowFailure -QuietOutput
                     if (-not $compRes.Success) {
-                        Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('compile', '--fqbn', 'esp32:esp32:XIAO_ESP32S3', '--output-dir', $smokeOut, $smokeDir)
+                        Invoke-LoggedCommand -FilePath $ArduinoCliPath -Arguments @('compile', '--fqbn', 'esp32:esp32:XIAO_ESP32S3', '--output-dir', $smokeOut, $smokeDir) | Out-Null
                     }
                     $bins = @(Get-ChildItem -Path $smokeOut -Filter '*.bin' -ErrorAction SilentlyContinue)
                     if ($bins.Count -eq 0) {
@@ -749,7 +851,8 @@ void loop() {}
                 -ItemName 'Python 3.12 (Python.Python.3.12)' `
                 -Reason 'Optional: required for local SSCMA model training, INT8 quantization, and Arm Ethos-U55 Vela compilation.' `
                 -Method 'winget install --id Python.Python.3.12 -e --source winget')) {
-                Invoke-LoggedCommand -FilePath 'winget' -Arguments @('install', '--id', 'Python.Python.3.12', '-e', '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements') -Retries 2
+                Invoke-LoggedCommand -FilePath 'winget' -Arguments @('install', '--id', 'Python.Python.3.12', '-e', '--source', 'winget', '--accept-source-agreements', '--accept-package-agreements') -Retries 2 | Out-Null
+                Record-ManifestItem -Id 'winget:Python.Python.3.12' -Kind 'winget' -Name 'Python 3.12' -Target 'Python.Python.3.12'
                 Refresh-SessionPath
                 $pyInfo = Find-PythonBin
             }
@@ -787,27 +890,30 @@ void loop() {}
                     Remove-Item -LiteralPath $sscmaDir -Recurse -Force
                 }
                 if (-not (Test-Path $sscmaDir)) {
-                    Invoke-LoggedCommand -FilePath 'git' -Arguments @('clone', '--depth', '1', 'https://github.com/Seeed-Studio/ModelAssistant.git', $sscmaDir) -Retries 2
+                    Invoke-LoggedCommand -FilePath 'git' -Arguments @('clone', '--depth', '1', 'https://github.com/Seeed-Studio/ModelAssistant.git', $sscmaDir) -Retries 2 | Out-Null
+                    Record-ManifestItem -Id 'dir:.tools/ModelAssistant' -Kind 'dir' -Name 'ModelAssistant (SSCMA repo)' -Target $sscmaDir
                 }
 
                 if (-not (Test-Path $venvPy)) {
-                    Invoke-LoggedCommand -FilePath $pyInfo.Exe -Arguments @('-m', 'venv', $venvDir)
+                    Invoke-LoggedCommand -FilePath $pyInfo.Exe -Arguments @('-m', 'venv', $venvDir) | Out-Null
+                    Record-ManifestItem -Id 'dir:.venv-sscma' -Kind 'dir' -Name 'Isolated SSCMA Python venv (.venv-sscma)' -Target $venvDir
                 }
 
                 $env:PIP_DISABLE_PIP_VERSION_CHECK = '1'
-                Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'pip', 'install', '--upgrade', 'pip', 'setuptools', 'wheel', 'packaging', 'pyserial') -Retries 2
-                Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'pip', 'install', '--prefer-binary', '--upgrade-strategy', 'only-if-needed', '-r', (Join-Path $sscmaDir 'requirements.txt')) -Retries 2
+                Write-Log -Level 'INFO' -Message 'Installing Python ML packages (PyTorch, onnx2tf, ethos-u-vela, ~2-4 GB). Streaming live output below...'
+                Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'pip', 'install', '--upgrade', 'pip', 'setuptools', 'wheel', 'packaging', 'pyserial') -Retries 2 | Out-Null
+                Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'pip', 'install', '--prefer-binary', '--upgrade-strategy', 'only-if-needed', '-r', (Join-Path $sscmaDir 'requirements.txt')) -Retries 2 | Out-Null
                 Invoke-LoggedCommand -FilePath $venvPy -Arguments @(
                     '-m', 'pip', 'install', '--prefer-binary', '--upgrade-strategy', 'only-if-needed',
                     'numpy>=1.23.0,<2.3.0', 'ethos-u-vela>=4.2.0,<=5.1.0',
                     'six', 'onnx2tf>=2.5.0,<=2.6.8', 'onnx-graphsurgeon', 'sng4onnx', 'sne4onnx', 'onnxoptimizer', 'ai-edge-litert', 'flatbuffers'
-                ) -Retries 2
+                ) -Retries 2 | Out-Null
                 Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'pip', 'install', '-e', $sscmaDir, '--no-deps') -AllowFailure | Out-Null
                 $mlReady = (Test-Path $venvPy) -and (Test-Path $venvVela)
             }
 
             if ($mlReady) {
-                Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'py_compile', (Join-Path $AppDir 'server\workers\train_sscma.py')) -QuietOutput
+                Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'py_compile', (Join-Path $AppDir 'server\workers\train_sscma.py')) -QuietOutput | Out-Null
                 $velaVer = (Invoke-LoggedCommand -FilePath $venvVela -Arguments @('--version') -AllowFailure -QuietOutput).Stdout.Trim()
                 Write-Log -Level 'OK' -Message "Python worker & Vela verified: $velaVer"
                 Set-EnvVarIfMissingOrLinuxDefault -EnvPath $envPath -Key 'SSCMA_DIR' -Value $sscmaDir

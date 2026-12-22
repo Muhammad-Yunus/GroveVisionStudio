@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="gvs-bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1890F1" />
+      <stop offset="55%" stop-color="#0078D4" />
+      <stop offset="100%" stop-color="#005A9E" />
+    </linearGradient>
+    <linearGradient id="gvs-lens" x1="48" y1="48" x2="80" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" />
+      <stop offset="100%" stop-color="#7DD3FC" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded Fluent Blue Icon Container -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#gvs-bg)" />
+  <rect x="5" y="5" width="118" height="118" rx="27" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2" />
+
+  <!-- Subtle Chip Pins -->
+  <g stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round">
+    <!-- Top -->
+    <line x1="46" y1="22" x2="46" y2="33" />
+    <line x1="64" y1="22" x2="64" y2="33" />
+    <line x1="82" y1="22" x2="82" y2="33" />
+    <!-- Bottom -->
+    <line x1="46" y1="95" x2="46" y2="106" />
+    <line x1="64" y1="95" x2="64" y2="106" />
+    <line x1="82" y1="95" x2="82" y2="106" />
+    <!-- Left -->
+    <line x1="22" y1="46" x2="33" y2="46" />
+    <line x1="22" y1="64" x2="33" y2="64" />
+    <line x1="22" y1="82" x2="33" y2="82" />
+    <!-- Right -->
+    <line x1="95" y1="46" x2="106" y2="46" />
+    <line x1="95" y1="64" x2="106" y2="64" />
+    <line x1="95" y1="82" x2="106" y2="82" />
+  </g>
+
+  <!-- Microchip Body -->
+  <rect x="33" y="33" width="62" height="62" rx="12" fill="#004E8C" fill-opacity="0.45" stroke="#FFFFFF" stroke-width="5.5" />
+
+  <!-- Edge Vision Lens / Aperture Core -->
+  <circle cx="64" cy="64" r="16" stroke="url(#gvs-lens)" stroke-width="5" />
+  <circle cx="64" cy="64" r="6.5" fill="#FFFFFF" />
+  <circle cx="69" cy="59" r="2.2" fill="#0078D4" fill-opacity="0.55" />
+
+  <!-- Subtle AI Focus Corner Ticks -->
+  <g stroke="#BAE6FD" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" opacity="0.9">
+    <path d="M43 50 V44 H49" />
+    <path d="M79 44 H85 V50" />
+    <path d="M85 78 V84 H79" />
+    <path d="M49 84 H43 V78" />
+  </g>
+</svg>

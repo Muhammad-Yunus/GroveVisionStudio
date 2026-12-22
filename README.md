@@ -1,3 +1,5 @@
+<img src="public/app-icon.svg" alt="Grove Vision Studio Icon" width="72" height="72" />
+
 # Grove Vision Studio
 
 **A unified, browser-based Edge AI & Embedded Vision IDE for the Seeed Studio Grove Vision AI Module V2 (Himax WiseEye2 HX6538 + Arm Ethos-U55 NPU) paired with the Seeed Studio XIAO ESP32S3.**
@@ -213,6 +215,13 @@ Useful flags:
 - `-Port 3000`: Override HTTP server port
 
 All installer logs, PowerShell transcripts, and rotating JSONL runtime server logs are written to `.data/logs/` (secrets redacted automatically).
+
+`setup-windows.ps1` records only newly installed dependencies in `.data/install-manifest.json`. To cleanly uninstall without touching pre-existing system tools (like existing Python, Node.js, Git, or VS Build Tools):
+```powershell
+powershell -ExecutionPolicy Bypass -File .\uninstall-windows.ps1 -DryRun   # preview only
+powershell -ExecutionPolicy Bypass -File .\uninstall-windows.ps1           # interactive safe uninstall
+```
+Optional flags: `-AppOnly` (remove only app-local folders), `-RemoveData` (also prompt to delete `.env`, `.data/projects/`, and `.data/studio.db`), `-Yes` (auto-confirm non-user-data removals).
 
 ---
 

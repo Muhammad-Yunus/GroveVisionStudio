@@ -16,7 +16,9 @@ if (typeof window !== 'undefined' && typeof window.ResizeObserver !== 'undefined
       });
     }
   };
+}
 
+if (typeof window !== 'undefined') {
   window.addEventListener('error', (event) => {
     if (
       event.message === 'ResizeObserver loop completed with undelivered notifications.' ||
@@ -35,6 +37,14 @@ if (typeof window !== 'undefined' && typeof window.ResizeObserver !== 'undefined
   });
 
   window.addEventListener('unhandledrejection', (event) => {
+    const reason = event.reason as { message?: string; stack?: string } | undefined;
+    const msg = typeof reason?.message === 'string' ? reason.message : String(event.reason ?? '');
+    const stack = typeof reason?.stack === 'string' ? reason.stack : '';
+    // Ignore benign Vite HMR WebSocket disconnect when preview disables HMR.
+    if (msg.includes('WebSocket closed without opened') && stack.includes('@vite/client')) {
+      event.preventDefault();
+      return;
+    }
     console.error('[Grove Vision Studio] Unhandled promise rejection:', event.reason);
   });
 }

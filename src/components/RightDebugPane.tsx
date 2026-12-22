@@ -5,11 +5,30 @@ import {
   Camera,
   Video,
   Sliders,
+  Eye,
+  EyeOff,
+  RefreshCw,
+  Upload,
+  CheckCircle2,
+  AlertTriangle,
+  Info,
+  Zap,
+  Trash2,
 } from 'lucide-react';
+import {
+  NODE_CATALOG,
+  getAiOutputContract,
+  getNodeRuntimeTarget,
+  inferEdgeContract,
+} from '../codegen/arduinoGenerator';
 import type {
+  DeviceModelInfo,
+  EdgeSignalType,
   SerializedGraph,
+  SerializedGraphEdge,
   SscmaInferencePayload,
   StudioNodeData,
+  TrainingJobRecord,
 } from '../types/studio';
 
 interface RightDebugPaneProps {
@@ -17,24 +36,43 @@ interface RightDebugPaneProps {
   xiaoConnected: boolean;
   latestPayload: SscmaInferencePayload | null;
   classNames: string[];
+  classNamesSourceLabel?: string;
+  deviceModelInfo?: DeviceModelInfo | null;
+  trainedModels?: TrainingJobRecord[];
   selectedNode: { id: string; data: StudioNodeData } | null;
+  selectedEdge?: SerializedGraphEdge | null;
   graph?: SerializedGraph;
   onConnectGrove: () => void;
   onDisconnectGrove: () => void;
   onConnectXiao: () => void;
   onDisconnectXiao: () => void;
   onCaptureSample: () => void;
+  onRefreshDeviceModel?: () => void;
+  onOpenTrainMl?: () => void;
+  onFlashModel?: (opts: {
+    modelKey?: string;
+    localFile?: File;
+    modelName?: string;
+    classNames?: string[];
+  }) => void;
   onSetScoreThreshold?: (score: number) => void;
   onSetIouThreshold?: (iou: number) => void;
   onUpdateNodeParam: (nodeId: string, key: string, value: string | number | boolean) => void;
+  onUpdateNodeParams?: (nodeId: string, patch: Record<string, string | number | boolean>) => void;
+  onUpdateEdge?: (edgeId: string, patch: Partial<SerializedGraphEdge>) => void;
+  onDeleteEdge?: (edgeId: string) => void;
+  onDeleteNode?: (nodeId: string) => void;
 }
 
 const BOX_PALETTE = ['#0078D4', '#008272', '#D97706', '#8764B8', '#A4262C'];
 
 const NumericParamInput: React.FC<{
   value: number;
+  min?: number;
+  max?: number;
+  step?: number;
   onCommit: (next: number) => void;
-}> = ({ value, onCommit }) => {
+}> = ({ value, min, max, step, onCommit }) => {
   const [draft, setDraft] = useState<string>(Number.isFinite(value) ? String(value) : '0');
 
   useEffect(() => {
@@ -44,6 +82,9 @@ const NumericParamInput: React.FC<{
   return (
     <input
       type="number"
+      min={min}
+      max={max}
+      step={step}
       value={draft}
       onChange={(e) => {
         const nextStr = e.target.value;
@@ -65,6 +106,277 @@ const NumericParamInput: React.FC<{
     />
   );
 };
+
+interface ParamOption {
+  value: string | number;
+  label: string;
+}
+
+interface ParamMeta {
+  label?: string;
+  hint?: string;
+  placeholder?: string;
+  secret?: boolean;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: ParamOption[];
+  numeric?: boolean;
+}
+
+const XIAO_PIN_OPTIONS: ParamOption[] = [
+  { value: 1, label: 'GPIO 1 (D0 / A0)' },
+  { value: 2, label: 'GPIO 2 (D1 / A1)' },
+  { value: 3, label: 'GPIO 3 (D2 / A2)' },
+  { value: 4, label: 'GPIO 4 (D3 / A3)' },
+  { value: 5, label: 'GPIO 5 (D4 / SDA)' },
+  { value: 6, label: 'GPIO 6 (D5 / SCL)' },
+  { value: 7, label: 'GPIO 7 (D8 / SCK)' },
+  { value: 8, label: 'GPIO 8 (D9 / MISO)' },
+  { value: 9, label: 'GPIO 9 (D10 / MOSI)' },
+  { value: 21, label: 'GPIO 21 (SD_CS)' },
+  { value: 43, label: 'GPIO 43 (D6 / TX)' },
+  { value: 44, label: 'GPIO 44 (D7 / RX)' },
+];
+
+const PARAM_META: Record<string, ParamMeta> = {
+  resolution: {
+    label: 'Frame Coordinate Size (ESP32 Overlay)',
+    hint: 'Used for HTML canvas sizing and ROI/tripwire pixel math. Does not reconfigure Grove V2 camera firmware.',
+    options: [
+      { value: '96x96', label: '96x96 (FOMO Ultra-Fast)' },
+      { value: '128x128', label: '128x128' },
+      { value: '192x192', label: '192x192 (Swift-YOLO Default)' },
+      { value: '240x240', label: '240x240 (Balanced)' },
+      { value: '320x240', label: '320x240 (QVGA)' },
+      { value: '320x320', label: '320x320 (High Detail)' },
+      { value: '640x480', label: '640x480 (VGA)' },
+    ],
+  },
+  confidenceMin: {
+    label: 'ESP32 Min Score Filter (%)',
+    hint: 'Filters results inside XIAO ESP32S3 C++. For live Grove V2 threshold, use AT+TSCORE in Video Stream.',
+    min: 1,
+    max: 99,
+    step: 1,
+  },
+  topK: { label: 'Top-K Classes', min: 1, max: 10, step: 1 },
+  drawSkeleton: { label: 'Draw Pose Skeleton' },
+  baudRate: {
+    label: 'Baud Rate (bps)',
+    numeric: true,
+    options: [
+      { value: 9600, label: '9600' },
+      { value: 57600, label: '57600' },
+      { value: 115200, label: '115200 (USB Default)' },
+      { value: 230400, label: '230400' },
+      { value: 460800, label: '460800' },
+      { value: 921600, label: '921600 (SSCMA Default)' },
+      { value: 1500000, label: '1500000' },
+      { value: 2000000, label: '2000000' },
+    ],
+  },
+  rxBufferBytes: {
+    label: 'UART RX Buffer (bytes)',
+    numeric: true,
+    options: [
+      { value: 8192, label: '8192 (8 KB)' },
+      { value: 16384, label: '16384 (16 KB Default)' },
+      { value: 32768, label: '32768 (32 KB)' },
+      { value: 65536, label: '65536 (64 KB)' },
+    ],
+  },
+  rxPin: { label: 'UART RX Pin', numeric: true, options: XIAO_PIN_OPTIONS },
+  txPin: { label: 'UART TX Pin', numeric: true, options: XIAO_PIN_OPTIONS },
+  sdaPin: { label: 'I2C SDA Pin', numeric: true, options: XIAO_PIN_OPTIONS },
+  sclPin: { label: 'I2C SCL Pin', numeric: true, options: XIAO_PIN_OPTIONS },
+  gpioPin: { label: 'GPIO Output Pin', numeric: true, options: XIAO_PIN_OPTIONS },
+  csPin: { label: 'microSD CS Pin', numeric: true, options: XIAO_PIN_OPTIONS },
+  includeImage: { label: 'Include JPEG Image Frame' },
+  i2cAddress: {
+    label: 'I2C Address',
+    options: [
+      { value: '0x62', label: '0x62 (Default)' },
+      { value: '0x63', label: '0x63' },
+      { value: '0x64', label: '0x64' },
+      { value: '0x65', label: '0x65' },
+    ],
+  },
+  clockHz: {
+    label: 'I2C Clock (Hz)',
+    numeric: true,
+    options: [
+      { value: 100000, label: '100 kHz (Standard)' },
+      { value: 400000, label: '400 kHz (Fast Mode)' },
+      { value: 1000000, label: '1 MHz (Fast Mode+)' },
+    ],
+  },
+  targetClassId: { label: 'Target Class ID (-1 = all)', min: -1, max: 1000, step: 1 },
+  minScore: { label: 'Min Score (%)', min: 1, max: 100, step: 1 },
+  maxDetections: { label: 'Max Detections', min: 1, max: 64, step: 1 },
+  xPct: { label: 'ROI X (%)', min: 0, max: 95, step: 1 },
+  yPct: { label: 'ROI Y (%)', min: 0, max: 95, step: 1 },
+  wPct: { label: 'ROI Width (%)', min: 5, max: 100, step: 1 },
+  hPct: { label: 'ROI Height (%)', min: 5, max: 100, step: 1 },
+  minDwellMs: { label: 'Min Dwell Time (ms)', min: 0, max: 600000, step: 50 },
+  filterOutside: { label: 'Filter Out Boxes Outside ROI' },
+  maxTracks: { label: 'Max Active Tracks', min: 4, max: 32, step: 1 },
+  iouThresholdPct: { label: 'Match IoU Threshold (%)', min: 5, max: 95, step: 1 },
+  maxDistPx: { label: 'Max Centroid Distance (px)', min: 5, max: 500, step: 1 },
+  maxMissedFrames: { label: 'Max Missed Frames', min: 1, max: 60, step: 1 },
+  orientation: {
+    label: 'Tripwire Orientation',
+    options: [
+      { value: 'vertical', label: 'Vertical Line (Left ↔ Right)' },
+      { value: 'horizontal', label: 'Horizontal Line (Top ↔ Bottom)' },
+    ],
+  },
+  linePosPct: { label: 'Line Position (%)', min: 5, max: 95, step: 1 },
+  minTrackAge: { label: 'Min Track Age (frames)', min: 1, max: 30, step: 1 },
+  bidirectional: { label: 'Bidirectional (IN & OUT)' },
+  minFrames: { label: 'Consecutive Hit Frames', min: 1, max: 60, step: 1 },
+  holdMs: { label: 'Latch / Hold Time (ms)', min: 0, max: 600000, step: 100 },
+  mode: {
+    label: 'WiFi Mode',
+    options: [
+      { value: 'AP', label: 'AP (Access Point / Hotspot)' },
+      { value: 'STA', label: 'STA (Connect to Router)' },
+      { value: 'AP_STA', label: 'AP + STA (Both Active)' },
+    ],
+  },
+  wifiMode: {
+    label: 'WiFi Mode',
+    options: [
+      { value: 'AP', label: 'AP (Access Point / Hotspot)' },
+      { value: 'STA', label: 'STA (Connect to Router)' },
+      { value: 'AP_STA', label: 'AP + STA (Both Active)' },
+    ],
+  },
+  apSsid: { label: 'Hotspot (AP) SSID', placeholder: 'Grove_Studio_AP' },
+  apPassword: {
+    label: 'Hotspot (AP) Password',
+    secret: true,
+    placeholder: 'Min 8 chars (or empty for open AP)',
+    hint: 'ESP32 SoftAP requires >= 8 chars or empty for open hotspot.',
+  },
+  staSsid: { label: 'Router (STA) SSID', placeholder: 'MyHomeWiFi' },
+  staPassword: {
+    label: 'Router (STA) Password',
+    secret: true,
+    placeholder: 'Router WiFi password',
+  },
+  channel: {
+    label: 'AP WiFi Channel',
+    numeric: true,
+    options: Array.from({ length: 13 }, (_, i) => ({ value: i + 1, label: `Channel ${i + 1}` })),
+  },
+  hiddenSsid: { label: 'Hide AP SSID Broadcast' },
+  apFallback: { label: 'Fallback to SoftAP if STA Fails' },
+  connectTimeoutSec: { label: 'STA Connect Timeout (s)', min: 3, max: 60, step: 1 },
+  wifiConnectTimeoutSec: { label: 'STA Connect Timeout (s)', min: 3, max: 60, step: 1 },
+  hostname: { label: 'mDNS Hostname (.local)', placeholder: 'grove-vision' },
+  port: { label: 'HTTP Port', min: 1, max: 65535, step: 1 },
+  route: { label: 'Stream JSON Route', placeholder: '/api/stream' },
+  refreshIntervalMs: {
+    label: 'Dashboard Poll Interval',
+    numeric: true,
+    options: [
+      { value: 80, label: '80 ms (~12 FPS)' },
+      { value: 120, label: '120 ms (~8 FPS)' },
+      { value: 160, label: '160 ms (~6 FPS Default)' },
+      { value: 250, label: '250 ms (4 FPS)' },
+      { value: 500, label: '500 ms (2 FPS)' },
+      { value: 1000, label: '1000 ms (1 FPS)' },
+    ],
+  },
+  enableCors: { label: 'Enable CORS Header (*)' },
+  dashboardTitle: { label: 'Dashboard Page Title', placeholder: 'Grove Vision Live Preview' },
+  drawBoxes: { label: 'Draw Bounding Boxes' },
+  drawTrackIds: { label: 'Draw Track IDs' },
+  drawTrails: { label: 'Draw Motion Trails' },
+  drawTripwire: { label: 'Draw Tripwire Line' },
+  drawRoiZone: { label: 'Draw ROI Zone' },
+  strokeWidth: {
+    label: 'Box Stroke Width',
+    numeric: true,
+    options: [
+      { value: 1, label: '1 px' },
+      { value: 2, label: '2 px (Default)' },
+      { value: 3, label: '3 px' },
+      { value: 4, label: '4 px' },
+      { value: 5, label: '5 px' },
+      { value: 6, label: '6 px' },
+    ],
+  },
+  boxColor: {
+    label: 'Box / Accent Color',
+    options: [
+      { value: '#0078D4', label: 'Blue (#0078D4)' },
+      { value: '#008272', label: 'Teal (#008272)' },
+      { value: '#107C10', label: 'Green (#107C10)' },
+      { value: '#D97706', label: 'Amber (#D97706)' },
+      { value: '#D13438', label: 'Red (#D13438)' },
+    ],
+  },
+  initialAngle: { label: 'Initial Angle (deg)', min: 0, max: 180, step: 1 },
+  minAngle: { label: 'Min Angle (deg)', min: 0, max: 180, step: 1 },
+  maxAngle: { label: 'Max Angle (deg)', min: 0, max: 180, step: 1 },
+  deadbandPx: { label: 'Center Deadband (px)', min: 0, max: 240, step: 1 },
+  stepGain: { label: 'Proportional Gain', min: 0.01, max: 5, step: 0.02 },
+  invertDirection: { label: 'Invert Pan Direction' },
+  useTone: { label: 'Use Buzzer tone() PWM' },
+  freqHz: { label: 'Buzzer Frequency (Hz)', min: 50, max: 20000, step: 50 },
+  durationMs: { label: 'Alert Duration (ms)', min: 20, max: 10000, step: 20 },
+  activeHigh: { label: 'Active HIGH Polarity' },
+  triggerOn: {
+    label: 'Trigger Condition',
+    options: [
+      { value: 'auto', label: 'Auto (Crossing / ROI / Detection)' },
+      { value: 'detection', label: 'Any Detection' },
+      { value: 'crossing', label: 'Tripwire Crossing' },
+      { value: 'roi', label: 'ROI Intrusion Dwell' },
+    ],
+  },
+  filePath: { label: 'CSV File Path', placeholder: '/detections.csv' },
+  logIntervalMs: { label: 'Log Interval (ms)', min: 50, max: 3600000, step: 50 },
+  includeHeader: { label: 'Write CSV Header Row' },
+  intervalMs: { label: 'Output Throttle (ms, 0 = every frame)', min: 0, max: 60000, step: 50 },
+  includePerf: { label: 'Include NPU Perf Timing' },
+  url: { label: 'Webhook URL', placeholder: 'http://192.168.4.2:3000/api/webhook' },
+  method: {
+    label: 'HTTP Method',
+    options: [
+      { value: 'POST', label: 'POST' },
+      { value: 'PUT', label: 'PUT' },
+    ],
+  },
+  authHeader: {
+    label: 'Authorization Header (Optional)',
+    secret: true,
+    placeholder: 'Bearer <token>',
+  },
+  cooldownMs: { label: 'Cooldown (ms)', min: 100, max: 3600000, step: 100 },
+  timeoutMs: {
+    label: 'HTTP Timeout',
+    numeric: true,
+    options: [
+      { value: 1000, label: '1000 ms (1s)' },
+      { value: 1500, label: '1500 ms (1.5s Default)' },
+      { value: 3000, label: '3000 ms (3s)' },
+      { value: 5000, label: '5000 ms (5s)' },
+      { value: 10000, label: '10000 ms (10s)' },
+    ],
+  },
+};
+
+function formatParamLabel(key: string): string {
+  const custom = PARAM_META[key]?.label;
+  if (custom) return custom;
+  return key
+    .replace(/([A-Z])/g, ' $1')
+    .replace(/^./, (c) => c.toUpperCase())
+    .trim();
+}
 
 const POSE_LINKS: Array<[number, number]> = [
   [5, 6],
@@ -138,16 +450,27 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
   xiaoConnected,
   latestPayload,
   classNames,
+  classNamesSourceLabel,
+  deviceModelInfo,
+  trainedModels = [],
   selectedNode,
+  selectedEdge,
   graph,
   onConnectGrove,
   onDisconnectGrove,
   onConnectXiao,
   onDisconnectXiao,
   onCaptureSample,
+  onRefreshDeviceModel,
+  onOpenTrainMl,
+  onFlashModel,
   onSetScoreThreshold,
   onSetIouThreshold,
   onUpdateNodeParam,
+  onUpdateNodeParams,
+  onUpdateEdge,
+  onDeleteEdge,
+  onDeleteNode,
 }) => {
   const [activeTab, setActiveTab] = useState<'stream' | 'properties'>('stream');
   const [confidenceThreshold, setConfidenceThreshold] = useState(65);
@@ -155,6 +478,19 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
   const [showBoxes, setShowBoxes] = useState(true);
   const [showFps, setShowFps] = useState(true);
   const [showHistogram, setShowHistogram] = useState(true);
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+  const [pendingLocalFile, setPendingLocalFile] = useState<File | null>(null);
+  const localModelInputRef = useRef<HTMLInputElement | null>(null);
+
+  const commitNodeParams = (nodeId: string, patch: Record<string, string | number | boolean>) => {
+    if (onUpdateNodeParams) {
+      onUpdateNodeParams(nodeId, patch);
+      return;
+    }
+    for (const [k, v] of Object.entries(patch)) {
+      onUpdateNodeParam(nodeId, k, v);
+    }
+  };
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const histCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -170,12 +506,12 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
     countOut: number;
   }>({ nextId: 1, tracks: [], countIn: 0, countOut: 0 });
 
-  // Automatically switch to Block Properties when user selects a node
+  // Automatically switch to Properties when user selects a node or wire
   useEffect(() => {
-    if (selectedNode) {
+    if (selectedNode || selectedEdge) {
       setActiveTab('properties');
     }
-  }, [selectedNode?.id]);
+  }, [selectedNode?.id, selectedEdge?.id]);
 
   // Render live Base64 JPEG frame (or Result-Only telemetry overlays) + FPS + RGB histogram
   useEffect(() => {
@@ -508,7 +844,7 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
       ctx.font = '500 11px "Public Sans", sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(
-        groveConnected ? 'Press Run or Send AT+INVOKE=1,0,0' : 'Grove Vision AI V2 Not Connected',
+        groveConnected ? 'Press Run (AT+INVOKE=-1,0,0) to stream' : 'Grove Vision AI V2 Not Connected',
         defaultW / 2,
         defaultH / 2 - 6,
       );
@@ -553,7 +889,7 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
           }`}
         >
           <Sliders className="w-3.5 h-3.5" />
-          <span>Block Properties</span>
+          <span>{selectedEdge && !selectedNode ? 'Wire Properties' : 'Properties'}</span>
         </button>
       </div>
 
@@ -606,6 +942,36 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
               )}
             </div>
           </div>
+
+          {/* Active Grove V2 Model & Labels Metadata */}
+          {groveConnected && (
+            <div className="p-2 rounded border border-[#E1DFDD] bg-[#FAF9F8] space-y-1 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[#201F1E] truncate">
+                  {deviceModelInfo?.name ||
+                    (deviceModelInfo?.address !== undefined
+                      ? `Model @ 0x${deviceModelInfo.address.toString(16)}`
+                      : 'Grove V2 Active Model')}
+                </span>
+                {onRefreshDeviceModel && (
+                  <button
+                    type="button"
+                    onClick={onRefreshDeviceModel}
+                    title="Query AT+MODEL? & AT+INFO?"
+                    className="p-1 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[#323130] shrink-0"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+              <div className="text-[10px] text-[#605E5C] leading-snug">
+                <span>Labels ({classNamesSourceLabel || 'Generic'}): </span>
+                <span className="font-mono-tabular text-[#201F1E]">
+                  {classNames.length > 0 ? classNames.join(', ') : 'class_0, class_1, ...'}
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Live Inference Canvas */}
           <div className="relative rounded border border-[#E1DFDD] bg-[#1B1A19] overflow-hidden">
@@ -719,59 +1085,646 @@ export const RightDebugPane: React.FC<RightDebugPaneProps> = ({
       ) : (
         <div className="flex-1 overflow-y-auto p-3">
           {selectedNode ? (
-            <div className="space-y-3">
-              <div className="pb-2 border-b border-[#E1DFDD]">
-                <div className="text-[13px] font-semibold text-[#201F1E]">
-                  {selectedNode.data.title}
-                </div>
-                <div className="text-[11px] font-mono-tabular text-[#605E5C]">
-                  Node ID: {selectedNode.id}
-                </div>
-              </div>
+            (() => {
+              const target = getNodeRuntimeTarget(selectedNode.data.kind);
+              const aiContract = getAiOutputContract(selectedNode.data.kind);
+              const mergedParams: Record<string, string | number | boolean> = {
+                ...(NODE_CATALOG.find((c) => c.kind === selectedNode.data.kind)?.defaultParams ?? {}),
+                ...selectedNode.data.params,
+              };
+              // Backwards-compat migration display for older saved projects with legacy ssid/password
+              if (
+                selectedNode.data.kind === 'wifi_ap_station' ||
+                selectedNode.data.kind === 'async_webserver'
+              ) {
+                if (mergedParams.ssid !== undefined) {
+                  if (selectedNode.data.params.apSsid === undefined) {
+                    mergedParams.apSsid = String(mergedParams.ssid);
+                  }
+                  if (selectedNode.data.params.staSsid === undefined) {
+                    mergedParams.staSsid = String(mergedParams.ssid);
+                  }
+                }
+                if (mergedParams.password !== undefined) {
+                  if (selectedNode.data.params.apPassword === undefined) {
+                    mergedParams.apPassword = String(mergedParams.password);
+                  }
+                  if (selectedNode.data.params.staPassword === undefined) {
+                    mergedParams.staPassword = String(mergedParams.password);
+                  }
+                }
+              }
 
-              <div className="space-y-2.5">
-                {Object.entries(selectedNode.data.params).map(([key, val]) => (
-                  <div key={key} className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[#323130]">
-                      {key}
-                    </label>
-                    {typeof val === 'boolean' ? (
-                      <label className="flex items-center gap-2 text-[12px]">
-                        <input
-                          type="checkbox"
-                          checked={val}
-                          onChange={(e) =>
-                            onUpdateNodeParam(selectedNode.id, key, e.target.checked)
-                          }
-                          className="accent-[#0078D4]"
-                        />
-                        <span>{val ? 'Enabled' : 'Disabled'}</span>
-                      </label>
-                    ) : typeof val === 'number' ? (
-                      <NumericParamInput
-                        value={val}
-                        onCommit={(parsed) => onUpdateNodeParam(selectedNode.id, key, parsed)}
+              const hasWifiNodeOnCanvas = Boolean(
+                graph?.nodes.some((n) => n.data.kind === 'wifi_ap_station'),
+              );
+              const isWebWithExternalWifi =
+                selectedNode.data.kind === 'async_webserver' && hasWifiNodeOnCanvas;
+              const activeWifiMode = String(
+                selectedNode.data.kind === 'wifi_ap_station'
+                  ? mergedParams.mode ?? 'AP'
+                  : mergedParams.wifiMode ?? 'AP',
+              ).toUpperCase();
+
+              const hiddenKeys = new Set<string>([
+                'fps',
+                'pixelFormat',
+                'targetClass',
+                'iouNms',
+                'inputSize',
+                'modelSource',
+                'modelFile',
+                'modelJobId',
+                'modelSizeBytes',
+                'ssid',
+                'password',
+              ]);
+
+              if (isWebWithExternalWifi) {
+                [
+                  'wifiMode',
+                  'apSsid',
+                  'apPassword',
+                  'staSsid',
+                  'staPassword',
+                  'apFallback',
+                  'wifiConnectTimeoutSec',
+                ].forEach((k) => hiddenKeys.add(k));
+              } else if (
+                selectedNode.data.kind === 'wifi_ap_station' ||
+                selectedNode.data.kind === 'async_webserver'
+              ) {
+                if (activeWifiMode === 'STA') {
+                  hiddenKeys.add('channel');
+                  hiddenKeys.add('hiddenSsid');
+                  if (!mergedParams.apFallback) {
+                    hiddenKeys.add('apSsid');
+                    hiddenKeys.add('apPassword');
+                  }
+                } else if (activeWifiMode === 'AP') {
+                  hiddenKeys.add('staSsid');
+                  hiddenKeys.add('staPassword');
+                  hiddenKeys.add('apFallback');
+                  hiddenKeys.add('connectTimeoutSec');
+                  hiddenKeys.add('wifiConnectTimeoutSec');
+                }
+              }
+
+              const modelSource = String(mergedParams.modelSource ?? 'device');
+              const modelFile = String(mergedParams.modelFile ?? '');
+              const modelJobId = String(mergedParams.modelJobId ?? '');
+              const modelSizeBytes = Number(mergedParams.modelSizeBytes ?? 0);
+              const completedJobs = trainedModels.filter(
+                (j) => j.status === 'completed' && Boolean(j.tfliteVelaKey),
+              );
+              const devName = deviceModelInfo?.name?.trim() || '';
+              const isMismatch =
+                groveConnected &&
+                modelSource !== 'device' &&
+                Boolean(modelFile) &&
+                Boolean(devName) &&
+                !devName.toLowerCase().includes(modelFile.replace(/\.tflite$/i, '').toLowerCase()) &&
+                !modelFile.replace(/\.tflite$/i, '').toLowerCase().includes(devName.toLowerCase());
+
+              const scopeClasses =
+                target.scope === 'grove-ref'
+                  ? 'bg-[#FFF9E6] border-[#F3D878] text-[#664500]'
+                  : target.scope === 'transport'
+                    ? 'bg-[#E6F7F5] border-[#9CE0D8] text-[#0B5D56]'
+                    : 'bg-[#EFF6FC] border-[#B8D8F3] text-[#004E8C]';
+
+              return (
+                <div className="space-y-3">
+                  <div className="pb-2 border-b border-[#E1DFDD] space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-semibold text-[#201F1E] truncate">
+                          {selectedNode.data.title}
+                        </div>
+                        <div className="text-[10px] font-mono-tabular text-[#605E5C] truncate">
+                          Node ID: {selectedNode.id}
+                        </div>
+                      </div>
+                      {onDeleteNode && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteNode(selectedNode.id)}
+                          title="Delete block (Del)"
+                          className="flex items-center gap-1 px-2 py-1 rounded border border-[#E1DFDD] hover:border-[#A4262C] hover:bg-[#FDE7E9] hover:text-[#A4262C] text-[10px] font-medium text-[#605E5C] shrink-0"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className={`p-2 rounded border text-[10px] leading-snug ${scopeClasses}`}>
+                      <div className="font-semibold mb-0.5">{target.label}</div>
+                      <div>{target.description}</div>
+                    </div>
+                  </div>
+
+                  {/* Dedicated Model Picker for AI Output Reader blocks */}
+                  {aiContract && (
+                    <div className="p-2.5 rounded border border-[#E1DFDD] bg-[#FAF9F8] space-y-2.5">
+                      <div className="space-y-0.5">
+                        <div className="text-[10px] font-semibold text-[#605E5C] uppercase tracking-wide">
+                          SSCMA Output Contract
+                        </div>
+                        <div className="text-[11px] font-mono-tabular font-semibold text-[#005A9E]">
+                          {aiContract.api}
+                        </div>
+                        <div className="text-[10px] text-[#605E5C]">{aiContract.label}</div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="block text-[11px] font-medium text-[#323130]">
+                          Model Reference Source
+                        </label>
+                        <select
+                          value={modelSource}
+                          onChange={(e) => {
+                            const nextSrc = e.target.value;
+                            if (nextSrc === 'device') {
+                              commitNodeParams(selectedNode.id, {
+                                modelSource: 'device',
+                                modelFile: deviceModelInfo?.name || '',
+                                modelJobId: '',
+                                modelSizeBytes: 0,
+                              });
+                            } else if (nextSrc === 'trained') {
+                              const first = completedJobs[0];
+                              commitNodeParams(selectedNode.id, {
+                                modelSource: 'trained',
+                                modelJobId: first?.id ?? '',
+                                modelFile: first ? `${first.id}_${first.modelArch}.tflite` : '',
+                                modelSizeBytes: first ? Math.round((first.metrics.modelSizeKb || 0) * 1024) : 0,
+                              });
+                            } else {
+                              commitNodeParams(selectedNode.id, {
+                                modelSource: 'local',
+                                modelJobId: '',
+                              });
+                            }
+                          }}
+                          className="w-full px-2 py-1.5 rounded border border-[#D2D0CE] bg-white text-[11px] focus:border-[#0078D4] focus:outline-none"
+                        >
+                          <option value="device">Currently Flashed on Grove V2 (AT+INFO)</option>
+                          <option value="trained">Trained Model (from Train ML)</option>
+                          <option value="local">Local .tflite File (Reference)</option>
+                        </select>
+                      </div>
+
+                      {modelSource === 'device' && (
+                        <div className="p-2 rounded border border-[#E1DFDD] bg-white text-[10px] space-y-1">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-semibold text-[#201F1E] truncate">
+                              {groveConnected
+                                ? deviceModelInfo?.name || 'No AT+INFO name reported'
+                                : 'Connect Grove V2 to read'}
+                            </span>
+                            {groveConnected && onRefreshDeviceModel && (
+                              <button
+                                type="button"
+                                onClick={onRefreshDeviceModel}
+                                className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#D2D0CE] hover:border-[#0078D4] text-[#323130] shrink-0"
+                              >
+                                <RefreshCw className="w-2.5 h-2.5" />
+                                <span>Read</span>
+                              </button>
+                            )}
+                          </div>
+                          {groveConnected && (
+                            <div className="text-[#605E5C]">
+                              Classes:{' '}
+                              <span className="font-mono-tabular text-[#201F1E]">
+                                {deviceModelInfo?.classes?.length
+                                  ? deviceModelInfo.classes.join(', ')
+                                  : '(none reported — using class_0..N)'}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {modelSource === 'trained' && (
+                        <div className="space-y-1.5">
+                          {completedJobs.length > 0 ? (
+                            (() => {
+                              const activeSelectedJob =
+                                completedJobs.find((j) => j.id === modelJobId) ?? completedJobs[0];
+                              return (
+                                <>
+                                  <select
+                                    value={activeSelectedJob.id}
+                                    onChange={(e) => {
+                                      const job = completedJobs.find((j) => j.id === e.target.value);
+                                      if (!job) return;
+                                      commitNodeParams(selectedNode.id, {
+                                        modelSource: 'trained',
+                                        modelJobId: job.id,
+                                        modelFile: `${job.id}_${job.modelArch}.tflite`,
+                                        modelSizeBytes: Math.round((job.metrics.modelSizeKb || 0) * 1024),
+                                      });
+                                    }}
+                                    className="w-full px-2 py-1.5 rounded border border-[#D2D0CE] bg-white text-[11px] font-mono-tabular focus:border-[#0078D4] focus:outline-none"
+                                  >
+                                    {completedJobs.map((job) => (
+                                      <option key={job.id} value={job.id}>
+                                        {job.id} · {job.modelArch} ({job.hyperparams.inputSize}px · mAP50 {(job.metrics.latestMap50 * 100).toFixed(0)}%)
+                                      </option>
+                                    ))}
+                                  </select>
+                                  {activeSelectedJob.classNames && activeSelectedJob.classNames.length > 0 && (
+                                    <div className="text-[10px] text-[#605E5C] truncate">
+                                      Saved labels:{' '}
+                                      <span className="font-mono-tabular text-[#201F1E]">
+                                        {activeSelectedJob.classNames.join(', ')}
+                                      </span>
+                                    </div>
+                                  )}
+                                  {onFlashModel && activeSelectedJob.tfliteVelaKey && (
+                                    <button
+                                      type="button"
+                                      disabled={!groveConnected}
+                                      onClick={() =>
+                                        onFlashModel({
+                                          modelKey: activeSelectedJob.tfliteVelaKey!,
+                                          modelName: `${activeSelectedJob.id}_${activeSelectedJob.modelArch}`,
+                                          classNames: activeSelectedJob.classNames,
+                                        })
+                                      }
+                                      className="w-full flex items-center justify-center gap-1.5 px-2 py-1.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[11px] font-medium disabled:opacity-50"
+                                    >
+                                      <Zap className="w-3.5 h-3.5" />
+                                      <span>
+                                        {groveConnected
+                                          ? 'Flash Selected Model to Grove V2'
+                                          : 'Connect Grove V2 to Flash'}
+                                      </span>
+                                    </button>
+                                  )}
+                                </>
+                              );
+                            })()
+                          ) : (
+                            <div className="p-2 rounded border border-[#E1DFDD] bg-white text-[10px] text-[#605E5C]">
+                              No completed Vela `.tflite` models yet. Train or flash one in Train ML.
+                            </div>
+                          )}
+                          {onOpenTrainMl && (
+                            <button
+                              type="button"
+                              onClick={onOpenTrainMl}
+                              className="w-full px-2 py-1 rounded border border-[#0078D4] bg-[#EFF6FC] hover:bg-[#DEECF9] text-[#005A9E] text-[10px] font-medium"
+                            >
+                              Open Train ML Workspace
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {modelSource === 'local' && (
+                        <div className="space-y-1.5">
+                          <input
+                            ref={localModelInputRef}
+                            type="file"
+                            accept=".tflite"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = '';
+                              if (!file) return;
+                              setPendingLocalFile(file);
+                              commitNodeParams(selectedNode.id, {
+                                modelSource: 'local',
+                                modelFile: file.name,
+                                modelJobId: '',
+                                modelSizeBytes: file.size,
+                              });
+                            }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => localModelInputRef.current?.click()}
+                            className="w-full flex items-center justify-center gap-1.5 px-2 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[#201F1E] text-[11px] font-medium"
+                          >
+                            <Upload className="w-3.5 h-3.5 text-[#0078D4]" />
+                            <span>Choose Local .tflite File</span>
+                          </button>
+                          {modelFile && (
+                            <div className="text-[10px] font-mono-tabular text-[#323130] truncate">
+                              {modelFile}
+                              {modelSizeBytes > 0 ? ` (${(modelSizeBytes / 1024).toFixed(1)} KB)` : ''}
+                            </div>
+                          )}
+                          {onFlashModel && pendingLocalFile && pendingLocalFile.name === modelFile && (
+                            <button
+                              type="button"
+                              disabled={!groveConnected}
+                              onClick={() =>
+                                onFlashModel({
+                                  localFile: pendingLocalFile,
+                                  modelName: pendingLocalFile.name.replace(/\.tflite$/i, ''),
+                                })
+                              }
+                              className="w-full flex items-center justify-center gap-1.5 px-2 py-1.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[11px] font-medium disabled:opacity-50"
+                            >
+                              <Zap className="w-3.5 h-3.5" />
+                              <span>
+                                {groveConnected
+                                  ? 'Flash Local .tflite to Grove V2'
+                                  : 'Connect Grove V2 to Flash'}
+                              </span>
+                            </button>
+                          )}
+                          {onOpenTrainMl && (
+                            <button
+                              type="button"
+                              onClick={onOpenTrainMl}
+                              className="w-full px-2 py-1 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[#323130] text-[10px]"
+                            >
+                              Open Train ML Flasher →
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Pre-flight Check when Grove V2 is connected */}
+                      {groveConnected && modelSource !== 'device' && modelFile && (
+                        <div
+                          className={`flex items-start gap-1.5 p-1.5 rounded border text-[10px] leading-snug ${
+                            isMismatch
+                              ? 'bg-[#FFF4CE] border-[#F3D878] text-[#664500]'
+                              : devName
+                                ? 'bg-[#DFF6DD] border-[#9FD89F] text-[#107C10]'
+                                : 'bg-[#F3F2F1] border-[#D2D0CE] text-[#323130]'
+                          }`}
+                        >
+                          {isMismatch ? (
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          ) : devName ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          ) : (
+                            <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#605E5C]" />
+                          )}
+                          <span>
+                            {isMismatch
+                              ? `Mismatch: Grove V2 currently runs "${devName}". Flash the selected model before deploying.`
+                              : devName
+                                ? `Matches connected Grove V2 ("${devName}").`
+                                : 'Unverified: connected Grove V2 has no AT+INFO name to compare.'}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {isWebWithExternalWifi && (
+                    <div className="flex items-start gap-1.5 p-2 rounded border border-[#B8D8F3] bg-[#EFF6FC] text-[10px] leading-snug text-[#004E8C]">
+                      <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        WiFi mode, SSID, and password are managed by the <strong>WiFi AP / Station</strong> block on the canvas.
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="space-y-2.5">
+                    {Object.entries(mergedParams)
+                      .filter(([key]) => !hiddenKeys.has(key))
+                      .map(([key, val]) => {
+                        const meta = PARAM_META[key];
+                        const secretId = `${selectedNode.id}:${key}`;
+                        const isRevealed = Boolean(revealedSecrets[secretId]);
+                        const selectOptions = meta?.options
+                          ? key === 'triggerOn' && selectedNode.data.kind !== 'http_webhook_post'
+                            ? meta.options.filter((opt) => opt.value !== 'auto')
+                            : meta.options
+                          : null;
+                        const valStr = String(val);
+                        const hasCurrentInOptions = selectOptions
+                          ? selectOptions.some((opt) => String(opt.value) === valStr)
+                          : true;
+
+                        return (
+                          <div key={key} className="space-y-1">
+                            <label className="block text-[11px] font-medium text-[#323130]">
+                              {formatParamLabel(key)}
+                            </label>
+                            {typeof val === 'boolean' ? (
+                              <label className="flex items-center gap-2 text-[12px]">
+                                <input
+                                  type="checkbox"
+                                  checked={val}
+                                  onChange={(e) =>
+                                    onUpdateNodeParam(selectedNode.id, key, e.target.checked)
+                                  }
+                                  className="accent-[#0078D4]"
+                                />
+                                <span>{val ? 'Enabled' : 'Disabled'}</span>
+                              </label>
+                            ) : selectOptions ? (
+                              <select
+                                value={valStr}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  const nextVal = meta?.numeric || typeof val === 'number' ? Number(raw) : raw;
+                                  onUpdateNodeParam(selectedNode.id, key, nextVal);
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded border border-[#D2D0CE] bg-white text-[12px] font-mono-tabular focus:border-[#0078D4] focus:outline-none"
+                              >
+                                {!hasCurrentInOptions && (
+                                  <option value={valStr}>{valStr} (Custom)</option>
+                                )}
+                                {selectOptions.map((opt) => (
+                                  <option key={String(opt.value)} value={String(opt.value)}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : typeof val === 'number' ? (
+                              <NumericParamInput
+                                value={val}
+                                min={meta?.min}
+                                max={meta?.max}
+                                step={meta?.step}
+                                onCommit={(parsed) => onUpdateNodeParam(selectedNode.id, key, parsed)}
+                              />
+                            ) : meta?.secret ? (
+                              <div className="relative flex items-center">
+                                <input
+                                  type={isRevealed ? 'text' : 'password'}
+                                  value={valStr}
+                                  placeholder={meta.placeholder}
+                                  onChange={(e) =>
+                                    onUpdateNodeParam(selectedNode.id, key, e.target.value)
+                                  }
+                                  className="w-full pl-2.5 pr-8 py-1.5 rounded border border-[#D2D0CE] text-[12px] font-mono-tabular focus:border-[#0078D4] focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRevealedSecrets((prev) => ({
+                                      ...prev,
+                                      [secretId]: !prev[secretId],
+                                    }))
+                                  }
+                                  aria-label={isRevealed ? 'Hide value' : 'Show value'}
+                                  className="absolute right-1.5 p-1 text-[#605E5C] hover:text-[#201F1E]"
+                                >
+                                  {isRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                </button>
+                              </div>
+                            ) : (
+                              <input
+                                type="text"
+                                value={valStr}
+                                placeholder={meta?.placeholder}
+                                onChange={(e) =>
+                                  onUpdateNodeParam(selectedNode.id, key, e.target.value)
+                                }
+                                className="w-full px-2.5 py-1.5 rounded border border-[#D2D0CE] text-[12px] font-mono-tabular focus:border-[#0078D4] focus:outline-none"
+                              />
+                            )}
+                            {meta?.hint && (
+                              <p className="text-[10px] leading-snug text-[#605E5C]">{meta.hint}</p>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              );
+            })()
+          ) : selectedEdge ? (
+            (() => {
+              const srcNode = graph?.nodes.find((n) => n.id === selectedEdge.source);
+              const dstNode = graph?.nodes.find((n) => n.id === selectedEdge.target);
+              const inferred =
+                srcNode && dstNode
+                  ? inferEdgeContract(srcNode.data.kind, dstNode.data.kind)
+                  : { signalType: 'data' as EdgeSignalType, label: 'Signal' };
+              const enabled = selectedEdge.enabled !== false;
+              const signalType = selectedEdge.signalType ?? inferred.signalType;
+              return (
+                <div className="space-y-3">
+                  <div className="pb-2 border-b border-[#E1DFDD] space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-semibold text-[#201F1E]">
+                          Wire Connection
+                        </div>
+                        <div className="text-[10px] font-mono-tabular text-[#605E5C] truncate">
+                          {selectedEdge.id}
+                        </div>
+                      </div>
+                      {onDeleteEdge && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteEdge(selectedEdge.id)}
+                          title="Delete wire (Del)"
+                          className="flex items-center gap-1 px-2 py-1 rounded border border-[#E1DFDD] hover:border-[#A4262C] hover:bg-[#FDE7E9] hover:text-[#A4262C] text-[10px] font-medium text-[#605E5C] shrink-0"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="p-2 rounded border border-[#C7E0F4] bg-[#EFF6FC] text-[10px] text-[#004E8C] space-y-0.5">
+                      <div className="font-semibold truncate">
+                        {srcNode?.data.title || selectedEdge.source} → {dstNode?.data.title || selectedEdge.target}
+                      </div>
+                      <div className="font-mono-tabular text-[9px] text-[#005A9E] truncate">
+                        {selectedEdge.source} → {selectedEdge.target}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <label className="flex items-center gap-2 text-[12px] text-[#201F1E]">
+                      <input
+                        type="checkbox"
+                        checked={enabled}
+                        onChange={(e) =>
+                          onUpdateEdge?.(selectedEdge.id, { enabled: e.target.checked })
+                        }
+                        className="accent-[#0078D4]"
                       />
-                    ) : (
+                      <span>Active (Enabled in validation &amp; C++ codegen)</span>
+                    </label>
+
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-medium text-[#323130]">
+                        Signal Type
+                      </label>
+                      <select
+                        value={signalType}
+                        onChange={(e) =>
+                          onUpdateEdge?.(selectedEdge.id, {
+                            signalType: e.target.value as EdgeSignalType,
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded border border-[#D2D0CE] bg-white text-[12px] focus:border-[#0078D4] focus:outline-none"
+                      >
+                        <option value="csi_frame">CSI-2 Camera Frame</option>
+                        <option value="sscma_stream">SSCMA JSON Stream (UART / I2C)</option>
+                        <option value="detections">Detections / Filtered Boxes</option>
+                        <option value="tracks">Tracks / Line Counts</option>
+                        <option value="trigger">Event Trigger</option>
+                        <option value="network">WiFi / mDNS Network</option>
+                        <option value="data">Generic Data Signal</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-medium text-[#323130]">
+                        Wire Label
+                      </label>
                       <input
                         type="text"
-                        value={String(val)}
+                        value={selectedEdge.label ?? ''}
+                        placeholder={inferred.label}
                         onChange={(e) =>
-                          onUpdateNodeParam(selectedNode.id, key, e.target.value)
+                          onUpdateEdge?.(selectedEdge.id, { label: e.target.value })
                         }
-                        className="w-full px-2.5 py-1.5 rounded border border-[#D2D0CE] text-[12px] font-mono-tabular focus:border-[#0078D4] focus:outline-none"
+                        className="w-full px-2.5 py-1.5 rounded border border-[#D2D0CE] text-[12px] focus:border-[#0078D4] focus:outline-none"
                       />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-medium text-[#323130]">
+                        Notes
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={selectedEdge.notes ?? ''}
+                        placeholder="Optional protocol, timing, or wiring note..."
+                        onChange={(e) =>
+                          onUpdateEdge?.(selectedEdge.id, { notes: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded border border-[#D2D0CE] text-[11px] focus:border-[#0078D4] focus:outline-none resize-none"
+                      />
+                    </div>
+
+                    {onDeleteEdge && (
+                      <button
+                        type="button"
+                        onClick={() => onDeleteEdge(selectedEdge.id)}
+                        className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded border border-[#F1707B] bg-[#FDE7E9] hover:bg-[#FBD1D5] text-[#A4262C] text-[11px] font-medium"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete Wire (Del)</span>
+                      </button>
                     )}
                   </div>
-                ))}
-              </div>
-            </div>
+                </div>
+              );
+            })()
           ) : (
             <div className="h-full flex flex-col items-center justify-center text-center p-4 text-[12px] text-[#605E5C]">
               <Sliders className="w-7 h-7 text-[#C8C6C4] mb-2" />
-              <p className="font-medium text-[#201F1E]">No Node Selected</p>
+              <p className="font-medium text-[#201F1E]">Nothing Selected</p>
               <p className="text-[11px] mt-1">
-                Click any node on the visual flow canvas to edit its parameters and update the C++ sketch.
+                Click any block or wire on the visual flow canvas to edit its properties or press Delete to remove it.
               </p>
             </div>
           )}

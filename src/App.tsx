@@ -16,6 +16,22 @@ import {
   Copy,
   Check,
   Download,
+  Folder,
+  Pencil,
+  CircuitBoard,
+  Wrench,
+  HelpCircle,
+  FileArchive,
+  RotateCcw,
+  RefreshCw,
+  Trash2,
+  ArrowLeftRight,
+  Hammer,
+  Cloud,
+  BookOpen,
+  Undo2,
+  Redo2,
+  History,
 } from 'lucide-react';
 import { DeviceDigitalTwin } from './components/DeviceDigitalTwin';
 import { NodeFlowEditor } from './components/NodeFlowEditor';
@@ -24,26 +40,47 @@ import { TrainMlWorkspace } from './components/TrainMlWorkspace';
 import { RightDebugPane } from './components/RightDebugPane';
 import { BottomConsole } from './components/BottomConsole';
 import { AiAssistantDrawer } from './components/AiAssistantDrawer';
+import { VersionHistoryModal } from './components/VersionHistoryModal';
 import {
+  NODE_CATALOG,
   PRESET_NAMES,
+  canConnectNodes,
   createNodeDataFromKind,
   generateArduinoSketch,
+  getAllowedConnectionRule,
+  getNodeRuntimeTarget,
   getPresetGraph,
+  inferEdgeContract,
+  nodeAcceptsIncoming,
+  nodeAllowsOutgoing,
+  sanitizeNodeParams,
+  suggestNodePosition,
   validateExecutionGraph,
 } from './codegen/arduinoGenerator';
-import { EspSerialMonitor, SscmaSerialClient } from './hardware/sscmaSerial';
-import { flashTfliteViaXmodem } from './hardware/xmodemFlasher';
+import { EspSerialMonitor, SscmaSerialClient, sleepMs } from './hardware/sscmaSerial';
+import {
+  DEFAULT_WE2_MODEL_ADDRESS,
+  flashTfliteViaXmodem,
+  formatHexAddress,
+  isRawTfliteFlatbuffer,
+} from './hardware/xmodemFlasher';
 import { flashXiaoEsp32S3, type EspBinaryPart } from './hardware/espFlasher';
 import type {
+  AiDryRunResult,
   ConsoleLogEntry,
   ConsoleTabId,
   DatasetRecord,
+  DeviceModelInfo,
   EnvironmentCapabilities,
   FirmwareBuildRecord,
+  GraphActionProposal,
   HardwareConfig,
   LineEnding,
   ProjectRecord,
+  ProjectVersionRecord,
+  ProjectVersionSummary,
   SerializedGraph,
+  SerializedGraphEdge,
   SscmaInferencePayload,
   TrainingHyperparams,
   TrainingJobRecord,
@@ -78,6 +115,34 @@ function nowTime(): string {
   return new Date().toTimeString().slice(0, 8);
 }
 
+function computeSketchClassNames(
+  targetGraph: SerializedGraph,
+  deviceInfo: DeviceModelInfo | null,
+  datasetClassNames: string[],
+  jobs: TrainingJobRecord[] = [],
+): string[] {
+  const aiNode = targetGraph.nodes.find((n) => n.data.category === 'ai-ml');
+  const modelSource = String(aiNode?.data.params.modelSource || 'device');
+  if (modelSource === 'device') {
+    if (deviceInfo?.hasInfoMetadata && deviceInfo.classes.length > 0) {
+      return deviceInfo.classes;
+    }
+    return [];
+  }
+  if (modelSource === 'trained') {
+    const selectedJobId = String(aiNode?.data.params.modelJobId || '');
+    const matchedJob = selectedJobId ? jobs.find((j) => j.id === selectedJobId) : undefined;
+    if (matchedJob?.classNames && matchedJob.classNames.length > 0) {
+      return matchedJob.classNames;
+    }
+    return datasetClassNames;
+  }
+  if (deviceInfo?.hasInfoMetadata && deviceInfo.classes.length > 0) {
+    return deviceInfo.classes;
+  }
+  return datasetClassNames;
+}
+
 export default function App() {
   const initialPreset = useMemo(() => getPresetGraph('YOLO-Swift'), []);
   const [mode, setMode] = useState<WorkbenchMode>('split');
@@ -88,12 +153,33 @@ export default function App() {
   const [inoCode, setInoCode] = useState<string>(() =>
     generateArduinoSketch(initialPreset.graph, initialPreset.hardwareConfig),
   );
+  const hasManualCodeEditRef = useRef(false);
+  const applyGeneratedIno = useCallback((code: string) => {
+    hasManualCodeEditRef.current = false;
+    setInoCode(code);
+  }, []);
+  const handleManualCodeChange = useCallback((code: string) => {
+    hasManualCodeEditRef.current = true;
+    setInoCode(code);
+    setHasUnsavedChanges(true);
+  }, []);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [selectedPin, setSelectedPin] = useState<string | null>('D6_TX');
+
+  type HistorySnapshot = {
+    graph: SerializedGraph;
+    hardwareConfig: HardwareConfig;
+    label: string;
+  };
+  const [historyPast, setHistoryPast] = useState<HistorySnapshot[]>([]);
+  const [historyFuture, setHistoryFuture] = useState<HistorySnapshot[]>([]);
+  const lastHistoryPushRef = useRef<{ key: string; at: number } | null>(null);
 
   // Backend Capabilities & Persistence
   const [capabilities, setCapabilities] = useState<EnvironmentCapabilities | null>(null);
   const [savingProject, setSavingProject] = useState(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
   // Dataset & ML Training
   const [dataset, setDataset] = useState<DatasetRecord>({
@@ -104,7 +190,10 @@ export default function App() {
     createdAt: new Date().toISOString(),
     samples: [],
   });
+  const [trainingJobs, setTrainingJobs] = useState<TrainingJobRecord[]>([]);
   const [activeTrainingJob, setActiveTrainingJob] = useState<TrainingJobRecord | null>(null);
+  const [isSubmittingTraining, setIsSubmittingTraining] = useState(false);
+  const isSubmittingTrainingRef = useRef(false);
 
   // Firmware Build & Flash
   const [isCompiling, setIsCompiling] = useState(false);
@@ -123,6 +212,7 @@ export default function App() {
   const [xiaoConnected, setXiaoConnected] = useState(false);
   const [isInvoking, setIsInvoking] = useState(false);
   const [latestPayload, setLatestPayload] = useState<SscmaInferencePayload | null>(null);
+  const [deviceModelInfo, setDeviceModelInfo] = useState<DeviceModelInfo | null>(null);
 
   // Console Logs
   const [consoleTab, setConsoleTab] = useState<ConsoleTabId>('system');
@@ -140,6 +230,7 @@ export default function App() {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [colabModalOpen, setColabModalOpen] = useState(false);
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [copiedColabCmd, setCopiedColabCmd] = useState(false);
 
   const appendLog = useCallback(
@@ -163,6 +254,7 @@ export default function App() {
   const espMonitorRef = useRef<EspSerialMonitor | null>(null);
   const buildEsRef = useRef<EventSource | null>(null);
   const trainEsRef = useRef<EventSource | null>(null);
+  const trainPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   if (!sscmaRef.current) {
     sscmaRef.current = new SscmaSerialClient({
@@ -170,9 +262,19 @@ export default function App() {
       onInference: (payload) => {
         setLatestPayload(payload);
       },
+      onDeviceModelInfo: (partial) => {
+        setDeviceModelInfo((prev) => ({
+          classes: prev?.classes ?? [],
+          hasInfoMetadata: prev?.hasInfoMetadata ?? false,
+          ...prev,
+          ...partial,
+          updatedAt: new Date().toISOString(),
+        }));
+      },
       onDisconnect: () => {
         setGroveConnected(false);
         setIsInvoking(false);
+        setDeviceModelInfo(null);
         appendLog('serial', 'Grove Vision AI V2 disconnected.', 'warn');
       },
     });
@@ -230,6 +332,7 @@ export default function App() {
           setHardwareConfig(pData.project.hardwareConfig);
           setGraph(pData.project.nodeGraph);
           setInoCode(pData.project.generatedIno);
+          setHasUnsavedChanges(false);
         } else {
           // Initialize default project in persistence
           await fetch(`/api/projects/${DEFAULT_PROJECT_ID}`, {
@@ -265,6 +368,7 @@ export default function App() {
         const jobsResp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}/training-jobs`);
         if (jobsResp.ok) {
           const jData = (await jobsResp.json()) as { jobs: TrainingJobRecord[] };
+          setTrainingJobs(jData.jobs);
           if (jData.jobs.length > 0) setActiveTrainingJob(jData.jobs[0]);
         }
 
@@ -285,7 +389,32 @@ export default function App() {
     (nextGraph: SerializedGraph, curConfig: HardwareConfig): HardwareConfig => {
       const hasUart = nextGraph.nodes.some((n) => n.data.kind === 'sscma_uart_client');
       const hasI2c = nextGraph.nodes.some((n) => n.data.kind === 'sscma_i2c_client');
-      const nextTransport = !hasUart && hasI2c ? 'i2c' : hasUart ? 'uart' : curConfig.transport;
+      const uartActive =
+        hasUart &&
+        nextGraph.edges.some((e) => {
+          if (e.enabled === false) return false;
+          const s = nextGraph.nodes.find((n) => n.id === e.source);
+          const t = nextGraph.nodes.find((n) => n.id === e.target);
+          return s?.data.kind === 'sscma_uart_client' || t?.data.kind === 'sscma_uart_client';
+        });
+      const i2cActive =
+        hasI2c &&
+        nextGraph.edges.some((e) => {
+          if (e.enabled === false) return false;
+          const s = nextGraph.nodes.find((n) => n.id === e.source);
+          const t = nextGraph.nodes.find((n) => n.id === e.target);
+          return s?.data.kind === 'sscma_i2c_client' || t?.data.kind === 'sscma_i2c_client';
+        });
+      const nextTransport =
+        !uartActive && i2cActive
+          ? 'i2c'
+          : uartActive && !i2cActive
+            ? 'uart'
+            : !hasUart && hasI2c
+              ? 'i2c'
+              : hasUart
+                ? 'uart'
+                : curConfig.transport;
       return nextTransport !== curConfig.transport
         ? { ...curConfig, transport: nextTransport }
         : curConfig;
@@ -293,11 +422,112 @@ export default function App() {
     [],
   );
 
-  const handleGraphChange = (nextGraph: SerializedGraph) => {
+  const handleSelectNode = useCallback((nodeId: string | null) => {
+    setSelectedNodeId(nodeId);
+    if (nodeId) setSelectedEdgeId(null);
+  }, []);
+
+  const handleSelectEdge = useCallback((edgeId: string | null) => {
+    setSelectedEdgeId(edgeId);
+    if (edgeId) setSelectedNodeId(null);
+  }, []);
+
+  const commitGraphState = useCallback(
+    (
+      nextGraph: SerializedGraph,
+      nextConfig: HardwareConfig,
+      label: string,
+      coalesceKey?: string,
+    ) => {
+      const now = Date.now();
+      const shouldCoalesce =
+        Boolean(coalesceKey) &&
+        lastHistoryPushRef.current?.key === coalesceKey &&
+        now - (lastHistoryPushRef.current?.at ?? 0) < 600;
+
+      if (!shouldCoalesce) {
+        setHistoryPast((prev) => [
+          ...prev.slice(-49),
+          { graph, hardwareConfig, label },
+        ]);
+      }
+      lastHistoryPushRef.current = coalesceKey ? { key: coalesceKey, at: now } : null;
+      setHistoryFuture([]);
+
+      setGraph(nextGraph);
+      setHasUnsavedChanges(true);
+      if (nextConfig !== hardwareConfig) setHardwareConfig(nextConfig);
+      applyGeneratedIno(
+        generateArduinoSketch(
+          nextGraph,
+          nextConfig,
+          computeSketchClassNames(nextGraph, deviceModelInfo, dataset.classNames, trainingJobs),
+        ),
+      );
+    },
+    [graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs],
+  );
+
+  const handleUndo = useCallback(() => {
+    if (historyPast.length === 0) return;
+    const prevSnap = historyPast[historyPast.length - 1];
+    lastHistoryPushRef.current = null;
+    setHistoryPast((p) => p.slice(0, -1));
+    setHistoryFuture((f) => [
+      ...f.slice(-49),
+      { graph, hardwareConfig, label: prevSnap.label },
+    ]);
+    setGraph(prevSnap.graph);
+    setHasUnsavedChanges(true);
+    setHardwareConfig(prevSnap.hardwareConfig);
+    setSelectedNodeId((cur) =>
+      cur && prevSnap.graph.nodes.some((n) => n.id === cur) ? cur : null,
+    );
+    setSelectedEdgeId((cur) =>
+      cur && prevSnap.graph.edges.some((e) => e.id === cur) ? cur : null,
+    );
+    applyGeneratedIno(
+      generateArduinoSketch(
+        prevSnap.graph,
+        prevSnap.hardwareConfig,
+        computeSketchClassNames(prevSnap.graph, deviceModelInfo, dataset.classNames, trainingJobs),
+      ),
+    );
+    appendLog('system', `Undo: ${prevSnap.label}`, 'info');
+  }, [historyPast, graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, appendLog]);
+
+  const handleRedo = useCallback(() => {
+    if (historyFuture.length === 0) return;
+    const nextSnap = historyFuture[historyFuture.length - 1];
+    lastHistoryPushRef.current = null;
+    setHistoryFuture((f) => f.slice(0, -1));
+    setHistoryPast((p) => [
+      ...p.slice(-49),
+      { graph, hardwareConfig, label: nextSnap.label },
+    ]);
+    setGraph(nextSnap.graph);
+    setHasUnsavedChanges(true);
+    setHardwareConfig(nextSnap.hardwareConfig);
+    setSelectedNodeId((cur) =>
+      cur && nextSnap.graph.nodes.some((n) => n.id === cur) ? cur : null,
+    );
+    setSelectedEdgeId((cur) =>
+      cur && nextSnap.graph.edges.some((e) => e.id === cur) ? cur : null,
+    );
+    applyGeneratedIno(
+      generateArduinoSketch(
+        nextSnap.graph,
+        nextSnap.hardwareConfig,
+        computeSketchClassNames(nextSnap.graph, deviceModelInfo, dataset.classNames, trainingJobs),
+      ),
+    );
+    appendLog('system', `Redo: ${nextSnap.label}`, 'info');
+  }, [historyFuture, graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, appendLog]);
+
+  const handleGraphChange = (nextGraph: SerializedGraph, label = 'Edit Graph') => {
     const syncedConfig = syncTransportFromGraph(nextGraph, hardwareConfig);
-    if (syncedConfig !== hardwareConfig) setHardwareConfig(syncedConfig);
-    setGraph(nextGraph);
-    setInoCode(generateArduinoSketch(nextGraph, syncedConfig));
+    const coalesceKey = label === 'Move Block' ? 'move_block' : undefined;
+    commitGraphState(nextGraph, syncedConfig, label, coalesceKey);
   };
 
   const handleUpdateNodeParam = (
@@ -317,17 +547,311 @@ export default function App() {
         : n,
     );
     const nextGraph = { ...graph, nodes: nextNodes };
-    setGraph(nextGraph);
-    setInoCode(generateArduinoSketch(nextGraph, hardwareConfig));
+    commitGraphState(nextGraph, hardwareConfig, `Edit ${key}`, `param:${nodeId}:${key}`);
   };
+
+  const handleUpdateNodeParams = (
+    nodeId: string,
+    patch: Record<string, string | number | boolean>,
+  ) => {
+    const nextNodes = graph.nodes.map((n) =>
+      n.id === nodeId
+        ? {
+            ...n,
+            data: {
+              ...n.data,
+              params: { ...n.data.params, ...patch },
+            },
+          }
+        : n,
+    );
+    const nextGraph = { ...graph, nodes: nextNodes };
+    commitGraphState(nextGraph, hardwareConfig, 'Update Block Config');
+  };
+
+  const handleUpdateEdge = (edgeId: string, patch: Partial<SerializedGraphEdge>) => {
+    const nextEdges = graph.edges.map((e) =>
+      e.id === edgeId ? { ...e, ...patch } : e,
+    );
+    const label =
+      'enabled' in patch
+        ? patch.enabled
+          ? 'Enable Wire'
+          : 'Disable Wire'
+        : 'Edit Wire Properties';
+    const coalesceKey =
+      'label' in patch
+        ? `edge_label:${edgeId}`
+        : 'notes' in patch
+          ? `edge_notes:${edgeId}`
+          : undefined;
+    commitGraphState({ ...graph, edges: nextEdges }, hardwareConfig, label, coalesceKey);
+  };
+
+  const handleDeleteEdge = useCallback(
+    (edgeId: string) => {
+      if (!graph.edges.some((e) => e.id === edgeId)) return;
+      commitGraphState(
+        { ...graph, edges: graph.edges.filter((e) => e.id !== edgeId) },
+        hardwareConfig,
+        'Delete Wire',
+      );
+      setSelectedEdgeId((cur) => (cur === edgeId ? null : cur));
+    },
+    [graph, hardwareConfig, commitGraphState],
+  );
+
+  const handleDeleteNode = useCallback(
+    (nodeId: string) => {
+      const target = graph.nodes.find((n) => n.id === nodeId);
+      if (!target) return;
+      commitGraphState(
+        {
+          nodes: graph.nodes.filter((n) => n.id !== nodeId),
+          edges: graph.edges.filter((e) => e.source !== nodeId && e.target !== nodeId),
+        },
+        hardwareConfig,
+        `Delete ${target.data.title}`,
+      );
+      setSelectedNodeId((cur) => (cur === nodeId ? null : cur));
+    },
+    [graph, hardwareConfig, commitGraphState],
+  );
+
+  const simulateAiGraphActions = useCallback(
+    (
+      baseGraph: SerializedGraph,
+      actions: GraphActionProposal[],
+    ): AiDryRunResult & { nextGraph: SerializedGraph } => {
+      const beforeValidation = validateExecutionGraph(baseGraph);
+      let nextNodes = [...baseGraph.nodes];
+      let nextEdges = [...baseGraph.edges];
+      let applied = 0;
+      const skipped: string[] = [];
+
+      for (const action of actions) {
+        if (action.type === 'add_node') {
+          const catalogItem = NODE_CATALOG.find((c) => c.kind === action.kind);
+          if (!catalogItem) {
+            skipped.push(`Unknown block kind "${action.kind}"`);
+            continue;
+          }
+          const tempGraph: SerializedGraph = { nodes: nextNodes, edges: nextEdges };
+          const id =
+            action.id && !nextNodes.some((n) => n.id === action.id)
+              ? action.id
+              : `node_${action.kind}_${Date.now().toString(36).slice(-4)}_${applied}`;
+          const { sanitized, warnings } = sanitizeNodeParams(action.kind, action.params);
+          for (const w of warnings) skipped.push(w);
+          const data = createNodeDataFromKind(action.kind);
+          const pos =
+            action.position &&
+            Number.isFinite(action.position.x) &&
+            Number.isFinite(action.position.y)
+              ? action.position
+              : suggestNodePosition(tempGraph, action.kind);
+          nextNodes.push({
+            id,
+            type: 'studioNode',
+            position: pos,
+            data: {
+              ...data,
+              title: action.title?.trim() || data.title,
+              params: { ...data.params, ...sanitized },
+            },
+          });
+          applied++;
+        } else if (action.type === 'update_node_params') {
+          const idx = nextNodes.findIndex((n) => n.id === action.nodeId);
+          if (idx === -1) {
+            skipped.push(`Block "${action.nodeId}" not found`);
+            continue;
+          }
+          const { sanitized, warnings } = sanitizeNodeParams(
+            nextNodes[idx].data.kind,
+            action.params,
+          );
+          for (const w of warnings) skipped.push(w);
+          if (Object.keys(sanitized).length === 0) {
+            skipped.push(`No valid parameter changes for "${action.nodeId}"`);
+            continue;
+          }
+          nextNodes[idx] = {
+            ...nextNodes[idx],
+            data: {
+              ...nextNodes[idx].data,
+              params: { ...nextNodes[idx].data.params, ...sanitized },
+            },
+          };
+          applied++;
+        } else if (action.type === 'remove_node') {
+          if (!nextNodes.some((n) => n.id === action.nodeId)) {
+            skipped.push(`Block "${action.nodeId}" not found`);
+            continue;
+          }
+          nextNodes = nextNodes.filter((n) => n.id !== action.nodeId);
+          nextEdges = nextEdges.filter(
+            (e) => e.source !== action.nodeId && e.target !== action.nodeId,
+          );
+          applied++;
+        } else if (action.type === 'add_edge') {
+          const tempGraph: SerializedGraph = { nodes: nextNodes, edges: nextEdges };
+          const check = canConnectNodes(tempGraph, action.source, action.target);
+          if (!check.ok) {
+            skipped.push(`Wire ${action.source}→${action.target}: ${check.reason}`);
+            continue;
+          }
+          const src = nextNodes.find((n) => n.id === action.source)!;
+          const dst = nextNodes.find((n) => n.id === action.target)!;
+          const inferred = inferEdgeContract(src.data.kind, dst.data.kind);
+          let edgeId = `e_${action.source}_${action.target}`;
+          let suffix = 1;
+          while (nextEdges.some((e) => e.id === edgeId)) {
+            edgeId = `e_${action.source}_${action.target}_${suffix++}`;
+          }
+          nextEdges.push({
+            id: edgeId,
+            source: action.source,
+            target: action.target,
+            sourceHandle: null,
+            targetHandle: null,
+            signalType: action.signalType ?? inferred.signalType,
+            label: action.label ?? inferred.label,
+            enabled: true,
+          });
+          applied++;
+        } else if (action.type === 'remove_edge') {
+          if (!action.edgeId && !(action.source && action.target)) {
+            skipped.push('remove_edge missing edgeId or source/target');
+            continue;
+          }
+          const before = nextEdges.length;
+          nextEdges = nextEdges.filter((e) => {
+            if (action.edgeId && e.id === action.edgeId) return false;
+            if (action.source && action.target && e.source === action.source && e.target === action.target) return false;
+            return true;
+          });
+          if (nextEdges.length === before) {
+            skipped.push('Wire to remove not found');
+            continue;
+          }
+          applied++;
+        } else if (action.type === 'set_edge_enabled') {
+          const idx = nextEdges.findIndex((e) => e.id === action.edgeId);
+          if (idx === -1) {
+            skipped.push(`Wire "${action.edgeId}" not found`);
+            continue;
+          }
+          nextEdges[idx] = { ...nextEdges[idx], enabled: Boolean(action.enabled) };
+          applied++;
+        }
+      }
+
+      const nextGraph: SerializedGraph = { nodes: nextNodes, edges: nextEdges };
+      const afterValidation = validateExecutionGraph(nextGraph);
+      const beforeSet = new Set(beforeValidation.problems);
+      const afterSet = new Set(afterValidation.problems);
+      const newProblems = afterValidation.problems.filter((p) => !beforeSet.has(p));
+      const resolvedProblems = beforeValidation.problems.filter((p) => !afterSet.has(p));
+
+      return {
+        nextGraph,
+        applied,
+        skipped,
+        resultingValid: afterValidation.valid,
+        resultingProblems: afterValidation.problems,
+        newProblems,
+        resolvedProblems,
+      };
+    },
+    [],
+  );
+
+  const handlePreviewAiGraphActions = useCallback(
+    (actions: GraphActionProposal[]): AiDryRunResult => {
+      const { nextGraph: _ng, ...summary } = simulateAiGraphActions(graph, actions);
+      return summary;
+    },
+    [graph, simulateAiGraphActions],
+  );
+
+  const handleApplyAiGraphActions = useCallback(
+    (actions: GraphActionProposal[]): { applied: number; skipped: string[] } => {
+      const result = simulateAiGraphActions(graph, actions);
+      if (result.applied > 0) {
+        const syncedConfig = syncTransportFromGraph(result.nextGraph, hardwareConfig);
+        commitGraphState(result.nextGraph, syncedConfig, 'AI Graph Update');
+        appendLog(
+          'system',
+          `Applied ${result.applied} AI graph change(s). Press Ctrl+Z to undo.`,
+          'success',
+        );
+      }
+      return { applied: result.applied, skipped: result.skipped };
+    },
+    [graph, hardwareConfig, simulateAiGraphActions, syncTransportFromGraph, commitGraphState, appendLog],
+  );
+
+  // Global Undo/Redo + Delete shortcuts (skipped while typing in inputs or Monaco code editor)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const isEditingText =
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        Boolean(target?.isContentEditable) ||
+        Boolean(target?.closest('.monaco-editor'));
+      if (isEditingText) return;
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if ((mod && e.key.toLowerCase() === 'y') || (mod && e.key.toLowerCase() === 'z' && e.shiftKey)) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        (mode === 'node-graph' || mode === 'split') &&
+        !aiDrawerOpen &&
+        !colabModalOpen &&
+        !historyModalOpen
+      ) {
+        if (selectedNodeId) {
+          e.preventDefault();
+          handleDeleteNode(selectedNodeId);
+        } else if (selectedEdgeId) {
+          e.preventDefault();
+          handleDeleteEdge(selectedEdgeId);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo, handleDeleteNode, handleDeleteEdge, mode, selectedNodeId, selectedEdgeId, aiDrawerOpen, colabModalOpen, historyModalOpen]);
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasUnsavedChanges]);
 
   const handleSelectPreset = (nextPreset: string) => {
     setPreset(nextPreset);
     const loaded = getPresetGraph(nextPreset);
-    setHardwareConfig(loaded.hardwareConfig);
-    setGraph(loaded.graph);
-    setInoCode(generateArduinoSketch(loaded.graph, loaded.hardwareConfig));
+    commitGraphState(loaded.graph, loaded.hardwareConfig, `Preset: ${nextPreset}`);
     setSelectedNodeId(null);
+    setSelectedEdgeId(null);
     appendLog('system', `Loaded preset "${nextPreset}" and regenerated Arduino sketch.`, 'info');
   };
 
@@ -346,12 +870,316 @@ export default function App() {
         }),
       });
       if (!resp.ok) throw new Error('Failed to save project');
+      setHasUnsavedChanges(false);
       appendLog('system', 'Project saved to database.', 'success');
     } catch (err) {
       appendLog('system', (err as Error).message, 'error');
     } finally {
       setSavingProject(false);
     }
+  };
+
+  const handleSaveVersion = async (
+    label: string,
+    notes: string,
+  ): Promise<ProjectVersionSummary> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 15000);
+    try {
+      // Ensure parent project row exists in SQLite before creating snapshot
+      const ensureResp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          name: projectName,
+          preset,
+          hardwareConfig,
+          nodeGraph: graph,
+          generatedIno: inoCode,
+        }),
+      });
+      if (!ensureResp.ok) {
+        const errText = await ensureResp.text().catch(() => '');
+        throw new Error(
+          `Failed to sync project before saving version (HTTP ${ensureResp.status})${
+            errText ? `: ${errText.slice(0, 120)}` : ''
+          }`,
+        );
+      }
+      setHasUnsavedChanges(false);
+
+      const resp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}/versions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          label,
+          notes,
+          preset,
+          hardwareConfig,
+          nodeGraph: graph,
+          generatedIno: inoCode,
+        }),
+      });
+      const rawText = await resp.text();
+      let data: { version?: ProjectVersionSummary; error?: string; requestId?: string } = {};
+      try {
+        data = JSON.parse(rawText) as {
+          version?: ProjectVersionSummary;
+          error?: string;
+          requestId?: string;
+        };
+      } catch {
+        throw new Error(`Unexpected server response (HTTP ${resp.status}).`);
+      }
+      if (!resp.ok || !data.version) {
+        const ref = data.requestId ? ` [ref: ${data.requestId}]` : '';
+        throw new Error(`${data.error || `Failed to save version (HTTP ${resp.status})`}${ref}`);
+      }
+      appendLog(
+        'system',
+        `Saved version "${data.version.label}" (${data.version.nodeCount} blocks, ${data.version.edgeCount} wires).`,
+        'success',
+      );
+      return data.version;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('Save version timed out after 15s. Please retry.');
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  const normalizeImportedGraphAndHw = (
+    rawGraph: SerializedGraph,
+    rawHw: unknown,
+    fallbackPreset: string,
+  ): {
+    graph: SerializedGraph;
+    hardwareConfig: HardwareConfig;
+    droppedNodes: number;
+    droppedEdges: number;
+  } => {
+    const basePreset = getPresetGraph(fallbackPreset);
+    const hwObj =
+      rawHw && typeof rawHw === 'object' && !Array.isArray(rawHw)
+        ? (rawHw as Partial<HardwareConfig>)
+        : {};
+    const mergedHw: HardwareConfig = {
+      ...basePreset.hardwareConfig,
+      ...hwObj,
+      boardTarget: 'XIAO_ESP32S3',
+      visionModule: 'Grove_Vision_AI_V2',
+      sensor: 'OV5647',
+      transport: hwObj.transport === 'i2c' ? 'i2c' : 'uart',
+      baudRate:
+        typeof hwObj.baudRate === 'number' && Number.isFinite(hwObj.baudRate)
+          ? hwObj.baudRate
+          : basePreset.hardwareConfig.baudRate,
+    };
+
+    const catalogByKind = new Map(NODE_CATALOG.map((c) => [c.kind, c]));
+    const seenNodeIds = new Set<string>();
+    const cleanNodes: SerializedGraph['nodes'] = [];
+    for (const n of rawGraph.nodes) {
+      if (
+        !n ||
+        typeof n.id !== 'string' ||
+        !n.id.trim() ||
+        seenNodeIds.has(n.id) ||
+        !n.data ||
+        !catalogByKind.has(n.data.kind) ||
+        !n.position ||
+        !Number.isFinite(n.position.x) ||
+        !Number.isFinite(n.position.y)
+      ) {
+        continue;
+      }
+      const cat = catalogByKind.get(n.data.kind)!;
+      const safeParams =
+        n.data.params && typeof n.data.params === 'object' && !Array.isArray(n.data.params)
+          ? { ...cat.defaultParams, ...n.data.params }
+          : { ...cat.defaultParams };
+      seenNodeIds.add(n.id);
+      cleanNodes.push({
+        id: n.id,
+        type: 'studioNode',
+        position: { x: Number(n.position.x), y: Number(n.position.y) },
+        data: {
+          ...n.data,
+          kind: cat.kind,
+          category: cat.category,
+          title: typeof n.data.title === 'string' && n.data.title.trim() ? n.data.title : cat.title,
+          params: safeParams,
+        },
+      });
+    }
+
+    const seenEdgeIds = new Set<string>();
+    const cleanEdges: SerializedGraphEdge[] = [];
+    for (const e of rawGraph.edges) {
+      if (
+        !e ||
+        typeof e.id !== 'string' ||
+        !e.id.trim() ||
+        seenEdgeIds.has(e.id) ||
+        !seenNodeIds.has(e.source) ||
+        !seenNodeIds.has(e.target)
+      ) {
+        continue;
+      }
+      seenEdgeIds.add(e.id);
+      cleanEdges.push({
+        ...e,
+        enabled: e.enabled !== false,
+      });
+    }
+
+    return {
+      graph: { nodes: cleanNodes, edges: cleanEdges },
+      hardwareConfig: mergedHw,
+      droppedNodes: rawGraph.nodes.length - cleanNodes.length,
+      droppedEdges: rawGraph.edges.length - cleanEdges.length,
+    };
+  };
+
+  const handleRestoreVersion = (version: ProjectVersionRecord) => {
+    const nextPreset = version.preset || preset;
+    const normalized = normalizeImportedGraphAndHw(
+      version.nodeGraph,
+      version.hardwareConfig,
+      nextPreset,
+    );
+    if (normalized.graph.nodes.length === 0) {
+      appendLog(
+        'system',
+        `[VersionHistory] Version "${version.label}" has no valid blocks; restore aborted.`,
+        'error',
+      );
+      return;
+    }
+    setPreset(nextPreset);
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    commitGraphState(normalized.graph, normalized.hardwareConfig, `Load: ${version.label}`);
+    if (typeof version.generatedIno === 'string' && version.generatedIno.trim()) {
+      const regenerated = generateArduinoSketch(
+        normalized.graph,
+        normalized.hardwareConfig,
+        computeSketchClassNames(
+          normalized.graph,
+          deviceModelInfo,
+          dataset.classNames,
+          trainingJobs,
+        ),
+      );
+      setInoCode(version.generatedIno);
+      // Preserve custom restored sketch from automatic class-label regeneration overwrite
+      hasManualCodeEditRef.current = version.generatedIno !== regenerated;
+    }
+    const dropNote =
+      normalized.droppedNodes > 0 || normalized.droppedEdges > 0
+        ? ` (sanitized: skipped ${normalized.droppedNodes} block(s), ${normalized.droppedEdges} wire(s))`
+        : '';
+    appendLog(
+      'system',
+      `Loaded version "${version.label}" (${normalized.graph.nodes.length} blocks, ${normalized.graph.edges.length} wires)${dropNote}. Press Ctrl+Z to undo.`,
+      normalized.droppedNodes > 0 || normalized.droppedEdges > 0 ? 'warn' : 'info',
+    );
+  };
+
+  const handleExportProjectJson = () => {
+    try {
+      const slug =
+        projectName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+      const payload = {
+        format: 'grove-vision-studio-project-v1',
+        exportedAt: new Date().toISOString(),
+        name: projectName,
+        preset,
+        hardwareConfig,
+        nodeGraph: graph,
+        generatedIno: inoCode,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `grove-studio-${slug}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      appendLog(
+        'system',
+        `Exported project backup JSON (${graph.nodes.length} blocks, ${graph.edges.length} wires).`,
+        'success',
+      );
+    } catch (err) {
+      appendLog('system', `Export JSON failed: ${(err as Error).message}`, 'error');
+    }
+  };
+
+  const handleImportProjectJson = async (file: File): Promise<string> => {
+    const text = await file.text();
+    let parsed: Record<string, unknown>;
+    try {
+      const raw = JSON.parse(text) as unknown;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('Root JSON value must be an object.');
+      }
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      throw new Error('Invalid JSON file.');
+    }
+    const rawGraph = parsed.nodeGraph as SerializedGraph | undefined;
+    if (!rawGraph || !Array.isArray(rawGraph.nodes) || !Array.isArray(rawGraph.edges)) {
+      throw new Error('JSON file is missing nodeGraph (nodes/edges arrays).');
+    }
+    if (!parsed.hardwareConfig || typeof parsed.hardwareConfig !== 'object' || Array.isArray(parsed.hardwareConfig)) {
+      throw new Error('JSON file is missing a valid hardwareConfig object.');
+    }
+    const nextPreset =
+      typeof parsed.preset === 'string' && parsed.preset.trim() ? parsed.preset.trim() : preset;
+    const normalized = normalizeImportedGraphAndHw(rawGraph, parsed.hardwareConfig, nextPreset);
+    if (normalized.graph.nodes.length === 0) {
+      throw new Error('No valid Grove Vision Studio blocks found in JSON.');
+    }
+    if (typeof parsed.name === 'string' && parsed.name.trim()) {
+      setProjectName(parsed.name.trim().slice(0, 120));
+    }
+    setPreset(nextPreset);
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    commitGraphState(normalized.graph, normalized.hardwareConfig, `Import: ${file.name}`);
+    if (typeof parsed.generatedIno === 'string' && parsed.generatedIno.trim()) {
+      const regenerated = generateArduinoSketch(
+        normalized.graph,
+        normalized.hardwareConfig,
+        computeSketchClassNames(
+          normalized.graph,
+          deviceModelInfo,
+          dataset.classNames,
+          trainingJobs,
+        ),
+      );
+      setInoCode(parsed.generatedIno);
+      hasManualCodeEditRef.current = parsed.generatedIno !== regenerated;
+    }
+    const summary = `Imported "${file.name}" (${normalized.graph.nodes.length} blocks, ${normalized.graph.edges.length} wires)${
+      normalized.droppedNodes > 0 || normalized.droppedEdges > 0
+        ? ` — skipped ${normalized.droppedNodes} invalid/duplicate block(s), ${normalized.droppedEdges} dangling/duplicate wire(s)`
+        : ''
+    }. Press Ctrl+Z to undo.`;
+    appendLog(
+      'system',
+      summary,
+      normalized.droppedNodes > 0 || normalized.droppedEdges > 0 ? 'warn' : 'success',
+    );
+    return summary;
   };
 
   const handleToggleTransport = () => {
@@ -363,9 +1191,7 @@ export default function App() {
       n.data.kind === oldKind ? { ...n, data: createNodeDataFromKind(nextKind) } : n,
     );
     const nextGraph = { ...graph, nodes: nextNodes };
-    setHardwareConfig(nextConfig);
-    setGraph(nextGraph);
-    setInoCode(generateArduinoSketch(nextGraph, nextConfig));
+    commitGraphState(nextGraph, nextConfig, `Switch Transport to ${nextTransport.toUpperCase()}`);
     appendLog(
       'system',
       `Switched Grove Vision V2 ↔ XIAO ESP32S3 transport to ${nextTransport.toUpperCase()}.`,
@@ -376,12 +1202,22 @@ export default function App() {
   // WebSerial connections
   const handleConnectGrove = async () => {
     try {
-      await sscmaRef.current?.connect(hardwareConfig.baudRate);
+      await sscmaRef.current?.connect(hardwareConfig.baudRate, {
+        getConflictReason: (port) =>
+          espMonitorRef.current?.getPort() === port
+            ? 'Port ini sedang dipakai oleh monitor XIAO ESP32S3. Klik Disconnect pada XIAO terlebih dahulu sebelum Connect Grove V2.'
+            : null,
+      });
       setGroveConnected(true);
       setConsoleTab('serial');
       await sscmaRef.current?.queryDeviceInfo();
     } catch (err) {
-      appendLog('serial', (err as Error).message, 'error');
+      const name = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
+      if (name === 'NotFoundError') {
+        appendLog('serial', 'Pemilihan port serial dibatalkan.', 'info');
+      } else {
+        appendLog('serial', (err as Error).message, 'error');
+      }
       setConsoleTab('serial');
     }
   };
@@ -390,15 +1226,38 @@ export default function App() {
     await sscmaRef.current?.disconnect();
     setGroveConnected(false);
     setIsInvoking(false);
+    setDeviceModelInfo(null);
+  };
+
+  const handleRefreshDeviceModel = async () => {
+    if (!groveConnected || !sscmaRef.current) {
+      appendLog('serial', 'Connect Grove Vision AI V2 before refreshing model metadata.', 'warn');
+      return;
+    }
+    try {
+      await sscmaRef.current.queryDeviceInfo();
+    } catch (err) {
+      appendLog('serial', `Failed to query device model info: ${(err as Error).message}`, 'warn');
+    }
   };
 
   const handleConnectXiao = async () => {
     try {
-      await espMonitorRef.current?.selectAndConnect(115200);
+      await espMonitorRef.current?.selectAndConnect(115200, {
+        getConflictReason: (port) =>
+          sscmaRef.current?.getPort() === port
+            ? 'Port ini sedang dipakai oleh Grove Vision V2. Putuskan koneksi Grove V2 terlebih dahulu sebelum Connect XIAO.'
+            : null,
+      });
       setXiaoConnected(true);
       setConsoleTab('serial');
     } catch (err) {
-      appendLog('serial', (err as Error).message, 'error');
+      const name = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
+      if (name === 'NotFoundError') {
+        appendLog('serial', 'Pemilihan port serial XIAO dibatalkan.', 'info');
+      } else {
+        appendLog('serial', (err as Error).message, 'error');
+      }
       setConsoleTab('serial');
     }
   };
@@ -435,6 +1294,12 @@ export default function App() {
     }
     try {
       await sscmaRef.current.sendCommand(cmd, ending);
+      const upper = cmd.trim().toUpperCase();
+      if (/^AT\+INVOKE=-1\b/.test(upper)) {
+        setIsInvoking(true);
+      } else if (/^AT\+BREAK\b/.test(upper)) {
+        setIsInvoking(false);
+      }
     } catch (err) {
       appendLog('serial', (err as Error).message, 'error');
     }
@@ -470,6 +1335,10 @@ export default function App() {
       buildEsRef.current = null;
       trainEsRef.current?.close();
       trainEsRef.current = null;
+      if (trainPollRef.current !== null) {
+        clearInterval(trainPollRef.current);
+        trainPollRef.current = null;
+      }
       void sscmaRef.current?.disconnect();
       void espMonitorRef.current?.disconnect();
     };
@@ -698,9 +1567,24 @@ export default function App() {
     modelArch: TrainingJobRecord['modelArch'],
     hyperparams: TrainingHyperparams,
   ) => {
+    if (
+      isSubmittingTrainingRef.current ||
+      activeTrainingJob?.status === 'queued' ||
+      activeTrainingJob?.status === 'running' ||
+      activeTrainingJob?.status === 'compiling_vela'
+    ) {
+      appendLog('training', 'A training/Vela job is already running. Wait for it to finish before starting another.', 'warn');
+      return;
+    }
+
+    isSubmittingTrainingRef.current = true;
+    setIsSubmittingTraining(true);
     trainEsRef.current?.close();
     trainEsRef.current = null;
-    setConsoleTab('training');
+    if (trainPollRef.current !== null) {
+      clearInterval(trainPollRef.current);
+      trainPollRef.current = null;
+    }
     appendLog('training', `Submitting ${modelArch} job to Colab T4 SSCMA worker...`, 'info');
 
     try {
@@ -719,16 +1603,68 @@ export default function App() {
         throw new Error(data.error || 'Failed to start training job');
       }
 
+      const upsertTrainingJob = (job: TrainingJobRecord) => {
+        setActiveTrainingJob(job);
+        setTrainingJobs((prev) => {
+          const idx = prev.findIndex((item) => item.id === job.id);
+          if (idx === -1) return [job, ...prev];
+          const next = [...prev];
+          next[idx] = job;
+          return next;
+        });
+      };
+
       const jobId = data.jobId;
       const jobResp = await fetch(`/api/training/jobs/${encodeURIComponent(jobId)}`);
       if (jobResp.ok) {
         const j = (await jobResp.json()) as { job: TrainingJobRecord };
-        setActiveTrainingJob(j.job);
+        upsertTrainingJob(j.job);
       }
 
       const es = new EventSource(`/api/events/${encodeURIComponent(data.channel)}`);
       trainEsRef.current = es;
       let completed = false;
+      let notifiedDisconnect = false;
+
+      const stopFallbackPolling = () => {
+        if (trainPollRef.current !== null) {
+          clearInterval(trainPollRef.current);
+          trainPollRef.current = null;
+        }
+      };
+
+      const syncJobSnapshot = async (): Promise<TrainingJobRecord | null> => {
+        const finalResp = await fetch(`/api/training/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
+        if (!finalResp?.ok) return null;
+        const j = (await finalResp.json()) as { job: TrainingJobRecord };
+        upsertTrainingJob(j.job);
+        if (j.job.status === 'completed' || j.job.status === 'failed') {
+          completed = true;
+          stopFallbackPolling();
+          es.close();
+          if (trainEsRef.current === es) trainEsRef.current = null;
+        }
+        return j.job;
+      };
+
+      const startFallbackPolling = () => {
+        if (trainPollRef.current !== null || completed) return;
+        trainPollRef.current = setInterval(() => {
+          if (completed) {
+            stopFallbackPolling();
+            return;
+          }
+          void syncJobSnapshot();
+        }, 2500);
+      };
+
+      es.addEventListener('ready', () => {
+        if (notifiedDisconnect && !completed) {
+          notifiedDisconnect = false;
+          stopFallbackPolling();
+          appendLog('training', 'Training event stream reconnected.', 'info');
+        }
+      });
 
       es.addEventListener('log', (evt) => {
         const parsed = JSON.parse((evt as MessageEvent).data) as {
@@ -765,33 +1701,46 @@ export default function App() {
 
       es.addEventListener('done', async () => {
         completed = true;
+        stopFallbackPolling();
         es.close();
         if (trainEsRef.current === es) trainEsRef.current = null;
-        const finalResp = await fetch(`/api/training/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
-        if (finalResp?.ok) {
-          const j = (await finalResp.json()) as { job: TrainingJobRecord };
-          setActiveTrainingJob(j.job);
-        }
+        await syncJobSnapshot();
       });
 
       es.onerror = async () => {
         if (completed) return;
-        es.close();
-        if (trainEsRef.current === es) trainEsRef.current = null;
-        appendLog('training', 'Training event stream disconnected. Syncing job status...', 'warn');
-        const finalResp = await fetch(`/api/training/jobs/${encodeURIComponent(jobId)}`).catch(() => null);
-        if (finalResp?.ok) {
-          const j = (await finalResp.json()) as { job: TrainingJobRecord };
-          setActiveTrainingJob(j.job);
+        if (!notifiedDisconnect) {
+          notifiedDisconnect = true;
+          appendLog(
+            'training',
+            'Training event stream interrupted — syncing job status & reconnecting...',
+            'warn',
+          );
+        }
+        const snap = await syncJobSnapshot();
+        if (!completed && (!snap || snap.status === 'queued' || snap.status === 'running' || snap.status === 'compiling_vela')) {
+          if (es.readyState === EventSource.CLOSED && trainEsRef.current === es) {
+            trainEsRef.current = null;
+          }
+          startFallbackPolling();
         }
       };
     } catch (err) {
       appendLog('training', (err as Error).message, 'error');
+    } finally {
+      isSubmittingTrainingRef.current = false;
+      setIsSubmittingTraining(false);
     }
   };
 
-  // Flash Vela .tflite/.img via WebSerial XMODEM-1K
-  const handleFlashVelaModel = async (opts: { modelKey?: string; localFile?: File }) => {
+  // Flash Vela .tflite (direct WE2 model slot @ 0x400000) or combined .img (@ 0x000000) via WebSerial XMODEM
+  const handleFlashVelaModel = async (opts: {
+    modelKey?: string;
+    localFile?: File;
+    flashAddress?: number;
+    modelName?: string;
+    classNames?: string[];
+  }) => {
     if (isFlashingGroveRef.current) {
       appendLog('serial', 'Grove Vision V2 XMODEM transfer is already active.', 'warn');
       return;
@@ -808,6 +1757,12 @@ export default function App() {
 
     isFlashingGroveRef.current = true;
     setIsInvoking(false);
+    let flashSucceeded = false;
+    let isModelSlot = false;
+    let flashedLabel = 'model_int8_vela.tflite';
+    let flashedBytesLen = 0;
+    let flashedAddress = DEFAULT_WE2_MODEL_ADDRESS;
+
     try {
       let bytes: Uint8Array;
       let label = 'model_int8_vela.tflite';
@@ -822,24 +1777,64 @@ export default function App() {
         return;
       }
 
+      const rawTflite = isRawTfliteFlatbuffer(bytes);
+      const targetAddress = rawTflite ? (opts.flashAddress ?? DEFAULT_WE2_MODEL_ADDRESS) : 0;
+      flashedLabel = label;
+      flashedBytesLen = bytes.byteLength;
+      flashedAddress = targetAddress;
+
       setConsoleTab('serial');
-      setXmodemProgress({ active: true, percent: 0, label: `Flashing ${label}` });
+      setXmodemProgress({
+        active: true,
+        percent: 0,
+        label: rawTflite
+          ? `Preparing ${label} → ${formatHexAddress(targetAddress)}`
+          : `Flashing firmware ${label} → 0x000000`,
+      });
       const port = await sscmaRef.current.pauseReaderForFlash();
+      let flashResult: { targetAddress: number; bytesSent: number; isModelSlot: boolean; rebootSent: boolean } | null = null;
       try {
-        await flashTfliteViaXmodem({
+        let currentPhase: 'bootloader' | 'preamble' | 'model' | 'reboot' = 'bootloader';
+        flashResult = await flashTfliteViaXmodem({
           port,
           tfliteBytes: bytes,
           fileName: label,
+          modelAddress: targetAddress,
+          autoReset: true,
           onLog: (m) => appendLog('serial', m, 'info'),
+          onPhase: (phase) => {
+            currentPhase = phase;
+            if (phase === 'bootloader') {
+              setXmodemProgress({ active: true, percent: 0, label: 'Entering WE2 bootloader (RTS / press RST)...' });
+            } else if (phase === 'preamble') {
+              setXmodemProgress({
+                active: true,
+                percent: 1,
+                label: `Sending 128B preamble (${formatHexAddress(targetAddress)})...`,
+              });
+            } else if (phase === 'reboot') {
+              setXmodemProgress({ active: true, percent: 100, label: 'Rebooting Grove Vision AI V2...' });
+            }
+          },
           onProgress: (percent, sent, total) => {
-            setXmodemProgress({
-              active: true,
-              percent,
-              label: `XMODEM-1K ${label} (${sent}/${total} packets)`,
-            });
+            if (currentPhase === 'model') {
+              setXmodemProgress({
+                active: true,
+                percent,
+                label: `${rawTflite ? 'XMODEM-CRC' : 'XMODEM-1K'} ${label} (${sent}/${total} packets)`,
+              });
+            }
           },
         });
-        appendLog('serial', `Successfully flashed ${label} to Grove Vision AI V2!`, 'success');
+        flashSucceeded = true;
+        isModelSlot = flashResult.isModelSlot;
+        appendLog(
+          'serial',
+          isModelSlot
+            ? `Successfully flashed ${label} to Grove Vision AI V2 slot ${formatHexAddress(flashedAddress)}!`
+            : `Successfully flashed ${label} to Grove Vision AI V2!`,
+          'success',
+        );
       } finally {
         if (sscmaRef.current.isStreamAlive()) {
           sscmaRef.current.resumeReaderAfterFlash();
@@ -848,6 +1843,52 @@ export default function App() {
           setGroveConnected(false);
         }
         setTimeout(() => setXmodemProgress({ active: false, percent: 0, label: '' }), 1500);
+      }
+
+      // Match SenseCraft Web Toolkit: wait for WE2 reboot into SSCMA, then sync AT+INFO (only when we have known labels) & query slot metadata
+      if (flashSucceeded && isModelSlot && sscmaRef.current?.isStreamAlive()) {
+        const modelDisplayName = (opts.modelName || flashedLabel).replace(/\.tflite$/i, '');
+        const explicitClassNames =
+          opts.classNames && opts.classNames.length > 0 ? opts.classNames : undefined;
+        const isLocalUnlabeledFlash = Boolean(opts.localFile) && !explicitClassNames;
+        const classNamesToSync = explicitClassNames ?? (dataset.classNames.length > 0 ? dataset.classNames : ['object']);
+        void (async () => {
+          await sleepMs(2200);
+          if (!sscmaRef.current?.isStreamAlive() || isFlashingGroveRef.current) return;
+          try {
+            if (isLocalUnlabeledFlash) {
+              appendLog(
+                'serial',
+                `[WE2 Flasher] Skipped overwriting AT+INFO classes for local file "${modelDisplayName}" (keeps generic labels instead of project dataset).`,
+                'info',
+              );
+              await sscmaRef.current.setModelInfo({
+                name: modelDisplayName,
+                classes: [],
+                sizeBytes: flashedBytesLen,
+              });
+            } else {
+              appendLog(
+                'serial',
+                `[WE2 Flasher] Syncing AT+INFO metadata (model: ${modelDisplayName}, classes: ${classNamesToSync.join(', ')})...`,
+                'info',
+              );
+              await sscmaRef.current.setModelInfo({
+                name: modelDisplayName,
+                classes: classNamesToSync,
+                sizeBytes: flashedBytesLen,
+              });
+            }
+            await sleepMs(150);
+            await sscmaRef.current.queryDeviceInfo();
+          } catch (syncErr) {
+            appendLog(
+              'serial',
+              `Post-flash AT+INFO sync skipped (board may still be rebooting): ${(syncErr as Error).message}`,
+              'warn',
+            );
+          }
+        })();
       }
     } catch (err) {
       setXmodemProgress({ active: false, percent: 0, label: '' });
@@ -875,6 +1916,138 @@ export default function App() {
     () => graph.nodes.find((n) => n.id === selectedNodeId) ?? null,
     [graph.nodes, selectedNodeId],
   );
+  const selectedEdge = useMemo(
+    () => graph.edges.find((e) => e.id === selectedEdgeId) ?? null,
+    [graph.edges, selectedEdgeId],
+  );
+
+  const livePreviewClassInfo = useMemo(() => {
+    if (groveConnected) {
+      if (deviceModelInfo?.hasInfoMetadata && deviceModelInfo.classes.length > 0) {
+        return {
+          names: deviceModelInfo.classes,
+          source: 'Device AT+INFO',
+        };
+      }
+      return {
+        names: [] as string[],
+        source: 'Generic (no AT+INFO)',
+      };
+    }
+    return {
+      names: dataset.classNames,
+      source: 'Project Dataset',
+    };
+  }, [groveConnected, deviceModelInfo, dataset.classNames]);
+
+  const sketchClassNames = useMemo(
+    () => computeSketchClassNames(graph, deviceModelInfo, dataset.classNames, trainingJobs),
+    [graph, deviceModelInfo, dataset.classNames, trainingJobs],
+  );
+  const sketchClassKey = sketchClassNames.join('\u0001');
+
+  const lastSyncedClassKeyRef = useRef<string | null>(null);
+  // Auto-sync CLASS_NAMES[] in generated sketch whenever resolved labels change (unless user hand-edited .ino)
+  useEffect(() => {
+    if (lastSyncedClassKeyRef.current === null) {
+      lastSyncedClassKeyRef.current = sketchClassKey;
+      return;
+    }
+    if (lastSyncedClassKeyRef.current === sketchClassKey) return;
+    lastSyncedClassKeyRef.current = sketchClassKey;
+    if (hasManualCodeEditRef.current) return;
+    setInoCode(generateArduinoSketch(graph, hardwareConfig, sketchClassNames));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sketchClassKey]);
+
+  const knowledgeGraph = useMemo(() => {
+    const SECRET_PARAM_KEYS = new Set(['password', 'apPassword', 'staPassword', 'authHeader']);
+    const redactParams = (params: Record<string, string | number | boolean>) => {
+      const out: Record<string, string | number | boolean> = {};
+      for (const [k, v] of Object.entries(params || {})) {
+        out[k] = SECRET_PARAM_KEYS.has(k) && String(v).trim() ? '***redacted***' : v;
+      }
+      return out;
+    };
+    const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
+    return {
+      projectName,
+      preset,
+      transport: hardwareConfig.transport,
+      baudRate: hardwareConfig.baudRate,
+      validation: graphValidation,
+      activeGroveV2Model: {
+        connected: groveConnected,
+        name: deviceModelInfo?.name ?? null,
+        size: deviceModelInfo?.size ?? null,
+        address: deviceModelInfo?.address ?? null,
+        hasInfoMetadata: deviceModelInfo?.hasInfoMetadata ?? false,
+        liveLabels: livePreviewClassInfo.names,
+        labelSource: livePreviewClassInfo.source,
+      },
+      dataset: {
+        name: dataset.name,
+        classNames: dataset.classNames,
+        sampleCount: dataset.samples?.length ?? 0,
+      },
+      trainedModels: trainingJobs
+        .filter((j) => j.status === 'completed' && Boolean(j.tfliteVelaKey))
+        .slice(0, 10)
+        .map((j) => ({
+          id: j.id,
+          modelArch: j.modelArch,
+          inputSize: j.hyperparams.inputSize,
+          map50: j.metrics.latestMap50,
+          modelSizeKb: j.metrics.modelSizeKb,
+          npuSramKb: j.metrics.npuSramKb,
+          classNames: j.classNames ?? null,
+        })),
+      nodes: graph.nodes.map((n) => ({
+        id: n.id,
+        kind: n.data.kind,
+        title: n.data.title,
+        category: n.data.category,
+        runtimeTarget: getNodeRuntimeTarget(n.data.kind).label,
+        params: redactParams(n.data.params),
+      })),
+      edges: graph.edges.map((e) => {
+        const src = nodesById.get(e.source);
+        const dst = nodesById.get(e.target);
+        const inferred =
+          src && dst ? inferEdgeContract(src.data.kind, dst.data.kind) : { signalType: 'data', label: 'Signal' };
+        return {
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          signalType: e.signalType ?? inferred.signalType,
+          label: e.label ?? inferred.label,
+          enabled: e.enabled !== false,
+          ...(e.notes ? { notes: e.notes } : {}),
+        };
+      }),
+      availableCatalogKinds: NODE_CATALOG.map((c) => ({
+        kind: c.kind,
+        category: c.category,
+        title: c.title,
+        acceptsIncoming: nodeAcceptsIncoming(c.kind),
+        allowsOutgoing: nodeAllowsOutgoing(c.kind),
+        rule: getAllowedConnectionRule(c.kind),
+        defaultParams: c.defaultParams,
+      })),
+    };
+  }, [
+    projectName,
+    preset,
+    hardwareConfig.transport,
+    hardwareConfig.baudRate,
+    graph,
+    graphValidation,
+    groveConnected,
+    deviceModelInfo,
+    livePreviewClassInfo,
+    dataset,
+    trainingJobs,
+  ]);
 
   const livePreviewFrameUrl = latestPayload?.data?.image
     ? latestPayload.data.image.startsWith('data:')
@@ -905,30 +2078,61 @@ export default function App() {
               {
                 id: 'file',
                 label: 'File',
+                icon: <Folder className="w-3.5 h-3.5 shrink-0 opacity-90" />,
                 items: [
-                  { label: 'Save Project', action: () => void handleSaveProject() },
-                  { label: 'Export Sketch & Graph (.zip)', action: () => void handleExportProjectZip() },
-                  { label: 'Reset to YOLO-Swift Preset', action: () => handleSelectPreset('YOLO-Swift') },
+                  {
+                    label: 'Save Project',
+                    icon: <Save className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => void handleSaveProject(),
+                  },
+                  {
+                    label: 'Version History & Backup...',
+                    icon: <History className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => setHistoryModalOpen(true),
+                  },
+                  {
+                    label: 'Export Sketch & Graph (.zip)',
+                    icon: <FileArchive className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => void handleExportProjectZip(),
+                  },
+                  {
+                    label: 'Reset to YOLO-Swift Preset',
+                    icon: <RotateCcw className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => handleSelectPreset('YOLO-Swift'),
+                  },
                 ],
               },
               {
                 id: 'edit',
                 label: 'Edit',
+                icon: <Pencil className="w-3.5 h-3.5 shrink-0 opacity-90" />,
                 items: [
                   {
                     label: 'Regenerate C++ from Nodes',
-                    action: () => setInoCode(generateArduinoSketch(graph, hardwareConfig)),
+                    icon: <RefreshCw className="w-3.5 h-3.5 shrink-0" />,
+                    action: () =>
+                      applyGeneratedIno(generateArduinoSketch(graph, hardwareConfig, sketchClassNames)),
                   },
-                  { label: 'Clear Active Console', action: () => setLogs([]) },
+                  {
+                    label: 'Clear Active Console',
+                    icon: <Trash2 className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => setLogs([]),
+                  },
                 ],
               },
               {
                 id: 'board',
                 label: 'Board',
+                icon: <CircuitBoard className="w-3.5 h-3.5 shrink-0 opacity-90" />,
                 items: [
-                  { label: 'Target: XIAO ESP32S3 + Grove Vision V2', action: () => {} },
+                  {
+                    label: 'Target: XIAO ESP32S3 + Grove Vision V2',
+                    icon: <Cpu className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => {},
+                  },
                   {
                     label: `Switch Transport (${hardwareConfig.transport === 'uart' ? 'I2C' : 'UART'})`,
+                    icon: <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />,
                     action: handleToggleTransport,
                   },
                 ],
@@ -936,17 +2140,35 @@ export default function App() {
               {
                 id: 'tools',
                 label: 'Tools',
+                icon: <Wrench className="w-3.5 h-3.5 shrink-0 opacity-90" />,
                 items: [
-                  { label: 'Compile Firmware (arduino-cli)', action: () => void compileFirmware(false) },
-                  { label: 'Google Colab T4 Setup Guide', action: () => setColabModalOpen(true) },
+                  {
+                    label: 'Compile Firmware (arduino-cli)',
+                    icon: <Hammer className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => void compileFirmware(false),
+                  },
+                  {
+                    label: 'Google Colab T4 Setup Guide',
+                    icon: <Cloud className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => setColabModalOpen(true),
+                  },
                 ],
               },
               {
                 id: 'help',
                 label: 'Help',
+                icon: <HelpCircle className="w-3.5 h-3.5 shrink-0 opacity-90" />,
                 items: [
-                  { label: 'SSCMA AT Protocol & Colab Setup', action: () => setColabModalOpen(true) },
-                  { label: 'Open AI Engineering Assistant', action: () => setAiDrawerOpen(true) },
+                  {
+                    label: 'SSCMA AT Protocol & Colab Setup',
+                    icon: <BookOpen className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => setColabModalOpen(true),
+                  },
+                  {
+                    label: 'Open AI Engineering Assistant',
+                    icon: <Sparkles className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => setAiDrawerOpen(true),
+                  },
                 ],
               },
             ].map((menu) => (
@@ -957,12 +2179,13 @@ export default function App() {
                     e.stopPropagation();
                     setOpenMenu(openMenu === menu.id ? null : menu.id);
                   }}
-                  className="px-2 py-1 rounded hover:bg-white/15 transition-colors whitespace-nowrap"
+                  className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/15 transition-colors whitespace-nowrap"
                 >
-                  {menu.label}
+                  {menu.icon}
+                  <span>{menu.label}</span>
                 </button>
                 {openMenu === menu.id && (
-                  <div className="absolute left-0 top-full mt-1 w-60 bg-white border border-[#E1DFDD] rounded shadow-lg py-1 z-50">
+                  <div className="absolute left-0 top-full mt-1 w-64 bg-white border border-[#E1DFDD] rounded shadow-lg py-1 z-50">
                     {menu.items.map((item) => (
                       <button
                         key={item.label}
@@ -971,9 +2194,12 @@ export default function App() {
                           setOpenMenu(null);
                           item.action();
                         }}
-                        className="w-full text-left px-3 py-1.5 text-[12px] text-[#201F1E] hover:bg-[#EFF6FC] hover:text-[#005A9E]"
+                        className="group w-full flex items-center gap-2 text-left px-3 py-1.5 text-[12px] text-[#201F1E] hover:bg-[#EFF6FC] hover:text-[#005A9E] whitespace-nowrap"
                       >
-                        {item.label}
+                        <span className="text-[#605E5C] group-hover:text-[#005A9E] transition-colors">
+                          {item.icon}
+                        </span>
+                        <span>{item.label}</span>
                       </button>
                     ))}
                   </div>
@@ -1012,7 +2238,7 @@ export default function App() {
             })}
           </div>
 
-        {/* Right: Actions & Colab Status */}
+        {/* Right: Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
           <select
             value={preset}
@@ -1027,14 +2253,57 @@ export default function App() {
             ))}
           </select>
 
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              disabled={historyPast.length === 0}
+              onClick={handleUndo}
+              title={
+                historyPast.length > 0
+                  ? `Undo: ${historyPast[historyPast.length - 1].label} (Ctrl+Z)`
+                  : 'Undo (Ctrl+Z)'
+              }
+              className="p-1.5 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-white disabled:opacity-40"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={historyFuture.length === 0}
+              onClick={handleRedo}
+              title={
+                historyFuture.length > 0
+                  ? `Redo: ${historyFuture[historyFuture.length - 1].label} (Ctrl+Y)`
+                  : 'Redo (Ctrl+Y)'
+              }
+              className="p-1.5 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-white disabled:opacity-40"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
           <button
             type="button"
             disabled={savingProject}
             onClick={() => void handleSaveProject()}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
+            title={hasUnsavedChanges ? 'Unsaved changes — click to save' : 'Project saved'}
+            className="relative flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
           >
             <Save className="w-3.5 h-3.5 text-white" />
             <span className="hidden sm:inline">{savingProject ? 'Saving...' : 'Save Project'}</span>
+            {hasUnsavedChanges && !savingProject && (
+              <span className="w-1.5 h-1.5 rounded-full bg-[#FFE599] shrink-0" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setHistoryModalOpen(true)}
+            title="Version History & JSON Backup"
+            className="flex items-center gap-1.5 px-2 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
+          >
+            <History className="w-3.5 h-3.5 text-white" />
+            <span className="hidden lg:inline">History</span>
           </button>
 
           <button
@@ -1068,23 +2337,6 @@ export default function App() {
             {isInvoking ? <Square className="w-3 h-3" /> : <Play className="w-3.5 h-3.5 text-[#A7F3D0]" />}
             <span>{isInvoking ? 'Stop' : 'Run'}</span>
           </button>
-
-          <button
-            type="button"
-            onClick={() => setColabModalOpen(true)}
-            className="hidden 2xl:flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-[#005A9E]/75 hover:bg-[#004E8C] text-[11px] font-medium text-white whitespace-nowrap"
-          >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                capabilities?.colabGpuAvailable ? 'bg-[#4ADE80]' : 'bg-[#BAE6FD]'
-              }`}
-            />
-            <span>
-              {capabilities?.colabGpuAvailable
-                ? `Colab (${capabilities.gpuName || 'T4 GPU'})`
-                : 'Colab Setup'}
-            </span>
-          </button>
         </div>
       </header>
 
@@ -1108,10 +2360,18 @@ export default function App() {
               <NodeFlowEditor
                 graph={graph}
                 selectedNodeId={selectedNodeId}
+                selectedEdgeId={selectedEdgeId}
                 showLibrary={true}
                 livePreviewFrameUrl={livePreviewFrameUrl}
+                canUndo={historyPast.length > 0}
+                canRedo={historyFuture.length > 0}
+                undoLabel={historyPast[historyPast.length - 1]?.label}
+                redoLabel={historyFuture[historyFuture.length - 1]?.label}
                 onChangeGraph={handleGraphChange}
-                onSelectNode={setSelectedNodeId}
+                onSelectNode={handleSelectNode}
+                onSelectEdge={handleSelectEdge}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
                 onSaveGraph={() => void handleSaveProject()}
               />
             )}
@@ -1121,18 +2381,26 @@ export default function App() {
                 <NodeFlowEditor
                   graph={graph}
                   selectedNodeId={selectedNodeId}
+                  selectedEdgeId={selectedEdgeId}
                   showLibrary={false}
                   livePreviewFrameUrl={livePreviewFrameUrl}
+                  canUndo={historyPast.length > 0}
+                  canRedo={historyFuture.length > 0}
+                  undoLabel={historyPast[historyPast.length - 1]?.label}
+                  redoLabel={historyFuture[historyFuture.length - 1]?.label}
                   onChangeGraph={handleGraphChange}
-                  onSelectNode={setSelectedNodeId}
+                  onSelectNode={handleSelectNode}
+                  onSelectEdge={handleSelectEdge}
+                  onUndo={handleUndo}
+                  onRedo={handleRedo}
                   onSaveGraph={() => void handleSaveProject()}
                 />
                 <CodeEditorPane
                   code={inoCode}
                   isCompiling={isCompiling}
-                  onChangeCode={setInoCode}
+                  onChangeCode={handleManualCodeChange}
                   onRegenerateFromNodes={() =>
-                    setInoCode(generateArduinoSketch(graph, hardwareConfig))
+                    applyGeneratedIno(generateArduinoSketch(graph, hardwareConfig, sketchClassNames))
                   }
                   onCompileArduino={() => void compileFirmware(false)}
                 />
@@ -1143,9 +2411,9 @@ export default function App() {
               <CodeEditorPane
                 code={inoCode}
                 isCompiling={isCompiling}
-                onChangeCode={setInoCode}
+                onChangeCode={handleManualCodeChange}
                 onRegenerateFromNodes={() =>
-                  setInoCode(generateArduinoSketch(graph, hardwareConfig))
+                  applyGeneratedIno(generateArduinoSketch(graph, hardwareConfig, sketchClassNames))
                 }
                 onCompileArduino={() => void compileFirmware(false)}
               />
@@ -1156,6 +2424,8 @@ export default function App() {
                 projectId={DEFAULT_PROJECT_ID}
                 dataset={dataset}
                 activeJob={activeTrainingJob}
+                trainingJobs={trainingJobs}
+                isSubmittingTraining={isSubmittingTraining}
                 capabilities={capabilities}
                 groveConnected={groveConnected}
                 latestFrameBase64={livePreviewFrameUrl}
@@ -1165,6 +2435,7 @@ export default function App() {
                   await refreshDataset();
                 }}
                 onGrabUsbFrame={handleGrabUsbFrame}
+                onSelectJob={setActiveTrainingJob}
                 onStartTraining={handleStartTraining}
                 onFlashVelaModel={handleFlashVelaModel}
               />
@@ -1188,17 +2459,28 @@ export default function App() {
             groveConnected={groveConnected}
             xiaoConnected={xiaoConnected}
             latestPayload={latestPayload}
-            classNames={dataset.classNames}
+            classNames={livePreviewClassInfo.names}
+            classNamesSourceLabel={livePreviewClassInfo.source}
+            deviceModelInfo={deviceModelInfo}
+            trainedModels={trainingJobs}
             selectedNode={selectedNode}
+            selectedEdge={selectedEdge}
             graph={graph}
             onConnectGrove={() => void handleConnectGrove()}
             onDisconnectGrove={() => void handleDisconnectGrove()}
             onConnectXiao={() => void handleConnectXiao()}
             onDisconnectXiao={() => void handleDisconnectXiao()}
             onCaptureSample={() => void handleGrabUsbFrame(0)}
+            onRefreshDeviceModel={() => void handleRefreshDeviceModel()}
+            onOpenTrainMl={() => setMode('train-ml')}
+            onFlashModel={(opts) => void handleFlashVelaModel(opts)}
             onSetScoreThreshold={handleSetScoreThreshold}
             onSetIouThreshold={handleSetIouThreshold}
             onUpdateNodeParam={handleUpdateNodeParam}
+            onUpdateNodeParams={handleUpdateNodeParams}
+            onUpdateEdge={handleUpdateEdge}
+            onDeleteEdge={handleDeleteEdge}
+            onDeleteNode={handleDeleteNode}
           />
         </aside>
       </div>
@@ -1208,7 +2490,33 @@ export default function App() {
         open={aiDrawerOpen}
         currentIno={inoCode}
         hardwareSummary={`Board: ${hardwareConfig.boardTarget}, Vision: ${hardwareConfig.visionModule}, Transport: ${hardwareConfig.transport.toUpperCase()} (${hardwareConfig.baudRate} bps)`}
+        knowledgeGraph={knowledgeGraph}
+        graphStats={{
+          nodes: graph.nodes.length,
+          activeEdges: graph.edges.filter((e) => e.enabled !== false).length,
+          problems: graphValidation.problems.length,
+        }}
+        canUndo={historyPast.length > 0}
+        onUndo={handleUndo}
+        onPreviewGraphActions={handlePreviewAiGraphActions}
+        onApplyGraphActions={handleApplyAiGraphActions}
+        onLog={(msg, level) => appendLog('system', msg, level)}
         onClose={() => setAiDrawerOpen(false)}
+      />
+
+      {/* Version History & Backup Modal */}
+      <VersionHistoryModal
+        open={historyModalOpen}
+        projectId={DEFAULT_PROJECT_ID}
+        currentNodeCount={graph.nodes.length}
+        currentEdgeCount={graph.edges.length}
+        currentPreset={preset}
+        onClose={() => setHistoryModalOpen(false)}
+        onSaveVersion={handleSaveVersion}
+        onRestoreVersion={handleRestoreVersion}
+        onExportCurrentJson={handleExportProjectJson}
+        onImportJsonFile={handleImportProjectJson}
+        onLog={(msg, level) => appendLog('system', msg, level)}
       />
 
       {/* Google Colab T4 Setup & Cloudflare Tunnel Modal */}

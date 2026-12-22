@@ -2,11 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
-import { eq, desc, inArray } from 'drizzle-orm';
+import { eq, and, desc, inArray } from 'drizzle-orm';
 import * as schema from '../src/db/schema.ts';
 import { createLogger } from './logger.ts';
 import type {
   ProjectRecord,
+  ProjectVersionRecord,
+  ProjectVersionSummary,
   DatasetRecord,
   DatasetSampleRecord,
   TrainingJobRecord,
@@ -107,6 +109,7 @@ export async function initDatabase(): Promise<{ sqliteConnected: boolean }> {
       current_epoch INTEGER NOT NULL DEFAULT 0,
       metrics TEXT NOT NULL,
       tflite_vela_key TEXT,
+      class_names TEXT NOT NULL DEFAULT '[]',
       logs TEXT NOT NULL,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
@@ -125,11 +128,24 @@ export async function initDatabase(): Promise<{ sqliteConnected: boolean }> {
       created_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS project_versions (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      label TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      preset TEXT NOT NULL DEFAULT 'YOLO-Swift',
+      hardware_config TEXT NOT NULL,
+      node_graph TEXT NOT NULL,
+      generated_ino TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_datasets_project ON datasets(project_id);
     CREATE INDEX IF NOT EXISTS idx_samples_dataset ON dataset_samples(dataset_id);
     CREATE INDEX IF NOT EXISTS idx_samples_project ON dataset_samples(project_id);
     CREATE INDEX IF NOT EXISTS idx_training_project ON training_jobs(project_id);
     CREATE INDEX IF NOT EXISTS idx_builds_project ON firmware_builds(project_id);
+    CREATE INDEX IF NOT EXISTS idx_versions_project ON project_versions(project_id);
   `);
 
   // Seamlessly migrate existing RustFS-named columns in-place without losing local data
@@ -148,6 +164,14 @@ export async function initDatabase(): Promise<{ sqliteConnected: boolean }> {
   }
   if (migratedColumns.length > 0) {
     log.info('Migrated legacy storage column names in SQLite', { migratedColumns });
+  }
+
+  const jobCols = sqliteClient
+    .prepare('PRAGMA table_info(training_jobs)')
+    .all() as Array<{ name: string }>;
+  if (!jobCols.some((c) => c.name === 'class_names')) {
+    sqliteClient.exec("ALTER TABLE training_jobs ADD COLUMN class_names TEXT NOT NULL DEFAULT '[]'");
+    log.info('Added class_names column to training_jobs table');
   }
 
   sqliteDb = drizzle(sqliteClient, { schema });
@@ -260,6 +284,131 @@ export async function deleteProject(id: string): Promise<boolean> {
     .where(eq(schema.projects.id, id))
     .returning({ id: schema.projects.id });
   return rows.length > 0;
+}
+
+export async function listProjectVersions(projectId: string): Promise<ProjectVersionSummary[]> {
+  const startMs = Date.now();
+  const db = getDb();
+  const rows = await db
+    .select()
+    .from(schema.projectVersions)
+    .where(eq(schema.projectVersions.projectId, projectId))
+    .orderBy(desc(schema.projectVersions.createdAt));
+  const summaries: ProjectVersionSummary[] = [];
+  for (const r of rows) {
+    try {
+      const nodeCount = Array.isArray(r.nodeGraph?.nodes) ? r.nodeGraph.nodes.length : 0;
+      const edgeCount = Array.isArray(r.nodeGraph?.edges) ? r.nodeGraph.edges.length : 0;
+      summaries.push({
+        id: r.id,
+        projectId: r.projectId,
+        label: r.label,
+        notes: r.notes ?? '',
+        preset: r.preset ?? 'YOLO-Swift',
+        nodeCount,
+        edgeCount,
+        createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : new Date(Number(r.createdAt) || Date.now()).toISOString(),
+      });
+    } catch (err) {
+      log.warn('Skipping malformed project_versions row', { projectId, versionId: r.id, error: err });
+    }
+  }
+  log.info('Listed project versions', { projectId, count: summaries.length, durationMs: Date.now() - startMs });
+  return summaries;
+}
+
+export async function getProjectVersion(
+  projectId: string,
+  versionId: string,
+): Promise<ProjectVersionRecord | null> {
+  const db = getDb();
+  const rows = await db
+    .select()
+    .from(schema.projectVersions)
+    .where(
+      and(
+        eq(schema.projectVersions.projectId, projectId),
+        eq(schema.projectVersions.id, versionId),
+      ),
+    );
+  const r = rows[0];
+  if (!r) return null;
+  if (!r.nodeGraph || !Array.isArray(r.nodeGraph.nodes) || !Array.isArray(r.nodeGraph.edges)) {
+    log.error('Stored project version has corrupted nodeGraph', { projectId, versionId });
+    throw new Error('Stored version snapshot appears corrupted.');
+  }
+  return {
+    id: r.id,
+    projectId: r.projectId,
+    label: r.label,
+    notes: r.notes ?? '',
+    preset: r.preset ?? 'YOLO-Swift',
+    nodeCount: r.nodeGraph.nodes.length,
+    edgeCount: r.nodeGraph.edges.length,
+    hardwareConfig: r.hardwareConfig,
+    nodeGraph: r.nodeGraph,
+    generatedIno: typeof r.generatedIno === 'string' ? r.generatedIno : '',
+    createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : new Date(Number(r.createdAt) || Date.now()).toISOString(),
+  };
+}
+
+export async function createProjectVersion(
+  version: Omit<ProjectVersionRecord, 'nodeCount' | 'edgeCount'>,
+): Promise<ProjectVersionSummary> {
+  const startMs = Date.now();
+  const db = getDb();
+  const createdAt = new Date(version.createdAt);
+  await db.insert(schema.projectVersions).values({
+    id: version.id,
+    projectId: version.projectId,
+    label: version.label,
+    notes: version.notes,
+    preset: version.preset,
+    hardwareConfig: version.hardwareConfig,
+    nodeGraph: version.nodeGraph,
+    generatedIno: version.generatedIno,
+    createdAt,
+  });
+  const nodeCount = Array.isArray(version.nodeGraph?.nodes) ? version.nodeGraph.nodes.length : 0;
+  const edgeCount = Array.isArray(version.nodeGraph?.edges) ? version.nodeGraph.edges.length : 0;
+  log.info('Created project version snapshot', {
+    projectId: version.projectId,
+    versionId: version.id,
+    label: version.label,
+    nodeCount,
+    edgeCount,
+    inoBytes: version.generatedIno.length,
+    durationMs: Date.now() - startMs,
+  });
+  return {
+    id: version.id,
+    projectId: version.projectId,
+    label: version.label,
+    notes: version.notes,
+    preset: version.preset,
+    nodeCount,
+    edgeCount,
+    createdAt: createdAt.toISOString(),
+  };
+}
+
+export async function deleteProjectVersion(
+  projectId: string,
+  versionId: string,
+): Promise<boolean> {
+  const db = getDb();
+  const rows = await db
+    .delete(schema.projectVersions)
+    .where(
+      and(
+        eq(schema.projectVersions.projectId, projectId),
+        eq(schema.projectVersions.id, versionId),
+      ),
+    )
+    .returning({ id: schema.projectVersions.id });
+  const deleted = rows.length > 0;
+  log.info('Deleted project version snapshot', { projectId, versionId, deleted });
+  return deleted;
 }
 
 export async function listDatasetsByProject(projectId: string): Promise<DatasetRecord[]> {
@@ -405,6 +554,73 @@ export async function deleteDatasetSample(
   return rows[0] ?? null;
 }
 
+export async function deleteEmptyDatasetClass(
+  datasetId: string,
+  classIndex: number,
+): Promise<{ ok: true; dataset: DatasetRecord } | { ok: false; status: number; error: string }> {
+  const db = getDb();
+  const ds = await getDatasetWithSamples(datasetId);
+  if (!ds) {
+    return { ok: false, status: 404, error: 'Dataset not found.' };
+  }
+  if (!Number.isInteger(classIndex) || classIndex < 0 || classIndex >= ds.classNames.length) {
+    return { ok: false, status: 400, error: 'Invalid class index.' };
+  }
+  if (ds.classNames.length <= 1) {
+    return { ok: false, status: 409, error: 'Cannot delete the last remaining class.' };
+  }
+
+  const targetName = ds.classNames[classIndex];
+  const samples = ds.samples ?? [];
+  const hasAnnotations = samples.some((s) =>
+    s.yoloAnnotations?.some((b) => b.classId === classIndex),
+  );
+  if (hasAnnotations) {
+    return {
+      ok: false,
+      status: 409,
+      error: `Class "${targetName}" still has annotations and cannot be deleted.`,
+    };
+  }
+
+  const nextClassNames = ds.classNames.filter((_, idx) => idx !== classIndex);
+  const sampleUpdates: Array<{ id: string; nextBoxes: YoloBox[] }> = [];
+  for (const s of samples) {
+    const boxes = s.yoloAnnotations ?? [];
+    if (boxes.some((b) => b.classId > classIndex)) {
+      const nextBoxes = boxes.map((b) => {
+        const nextClassId = b.classId > classIndex ? b.classId - 1 : b.classId;
+        return {
+          ...b,
+          classId: nextClassId,
+          className: nextClassNames[nextClassId] ?? b.className,
+        };
+      });
+      sampleUpdates.push({ id: s.id, nextBoxes });
+    }
+  }
+
+  db.transaction((tx) => {
+    tx.update(schema.datasets)
+      .set({ classNames: nextClassNames })
+      .where(eq(schema.datasets.id, datasetId))
+      .run();
+
+    for (const upd of sampleUpdates) {
+      tx.update(schema.datasetSamples)
+        .set({ yoloAnnotations: upd.nextBoxes })
+        .where(eq(schema.datasetSamples.id, upd.id))
+        .run();
+    }
+  });
+
+  const updated = await getDatasetWithSamples(datasetId);
+  if (!updated) {
+    return { ok: false, status: 500, error: 'Failed to reload dataset after class deletion.' };
+  }
+  return { ok: true, dataset: updated };
+}
+
 export async function createTrainingJob(job: TrainingJobRecord): Promise<TrainingJobRecord> {
   const db = getDb();
   const now = new Date();
@@ -418,6 +634,7 @@ export async function createTrainingJob(job: TrainingJobRecord): Promise<Trainin
     currentEpoch: job.currentEpoch,
     metrics: job.metrics,
     tfliteVelaKey: job.tfliteVelaKey,
+    classNames: job.classNames ?? [],
     logs: job.logs,
     createdAt: now,
     updatedAt: now,
@@ -462,6 +679,7 @@ export async function getTrainingJob(jobId: string): Promise<TrainingJobRecord |
     currentEpoch: r.currentEpoch,
     metrics: r.metrics,
     tfliteVelaKey: r.tfliteVelaKey,
+    classNames: Array.isArray(r.classNames) && r.classNames.length > 0 ? r.classNames : undefined,
     logs: r.logs,
     createdAt: r.createdAt.toISOString(),
     updatedAt: r.updatedAt.toISOString(),
@@ -485,6 +703,7 @@ export async function listTrainingJobsByProject(projectId: string): Promise<Trai
     currentEpoch: r.currentEpoch,
     metrics: r.metrics,
     tfliteVelaKey: r.tfliteVelaKey,
+    classNames: Array.isArray(r.classNames) && r.classNames.length > 0 ? r.classNames : undefined,
     logs: r.logs,
     createdAt: r.createdAt.toISOString(),
     updatedAt: r.updatedAt.toISOString(),

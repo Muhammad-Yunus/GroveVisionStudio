@@ -1,4 +1,5 @@
 import type {
+  EdgeSignalType,
   HardwareConfig,
   SerializedGraph,
   StudioNodeCategory,
@@ -20,37 +21,34 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
     kind: 'camera_ov5647',
     title: 'Camera OV5647 Input',
     category: 'sources',
-    description: 'MIPI CSI-2 sensor connected to Grove Vision AI Module V2',
+    description: 'MIPI CSI-2 sensor on Grove Vision AI V2 (frame coordinate scale reference for ESP32-S3)',
     defaultParams: {
       resolution: '240x240',
-      fps: 30,
-      pixelFormat: 'JPEG_BASE64',
     },
   },
 
-  // ================= AI & EDGE ML =================
+  // ================= AI & EDGE ML (GROVE V2 REFERENCE) =================
   {
     kind: 'yolo_swift_detector',
     title: 'YOLO-Swift Object Detector',
     category: 'ai-ml',
-    description: 'Ethos-U55 Vela INT8 object detection (AI.boxes())',
+    description: 'Reads bounding boxes from the model flashed on Grove Vision AI V2 (AI.boxes())',
     defaultParams: {
-      modelFile: 'swift_yolo_tiny_int8_vela.tflite',
-      targetClass: 'object',
-      inputSize: '192x192',
+      modelSource: 'device',
+      modelFile: '',
+      modelJobId: '',
       confidenceMin: 65,
-      iouNms: 45,
     },
   },
   {
     kind: 'fomo_detector',
     title: 'FOMO Centroid Detector',
     category: 'ai-ml',
-    description: 'MobileNetV2 FOMO fast object centroids (AI.boxes())',
+    description: 'Reads object centroids/boxes from the model flashed on Grove Vision AI V2 (AI.boxes())',
     defaultParams: {
-      modelFile: 'fomo_mobilenetv2_int8_vela.tflite',
-      targetClass: 'object',
-      inputSize: '96x96',
+      modelSource: 'device',
+      modelFile: '',
+      modelJobId: '',
       confidenceMin: 60,
     },
   },
@@ -58,9 +56,11 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
     kind: 'pose_estimation',
     title: 'Pose / Point Estimation',
     category: 'ai-ml',
-    description: 'Landmark / point inference via SSCMA (AI.points() + AI.boxes())',
+    description: 'Reads landmarks & keypoints from Grove Vision AI V2 (AI.keypoints() + AI.points())',
     defaultParams: {
-      modelFile: 'yolo_pose_192_int8_vela.tflite',
+      modelSource: 'device',
+      modelFile: '',
+      modelJobId: '',
       confidenceMin: 60,
       drawSkeleton: true,
     },
@@ -69,9 +69,11 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
     kind: 'image_classification',
     title: 'Image Classification',
     category: 'ai-ml',
-    description: 'MobileNetV2 / EfficientNet-Lite INT8 classifier (AI.classes())',
+    description: 'Reads class scores from Grove Vision AI V2 (AI.classes())',
     defaultParams: {
-      modelFile: 'cls_mobilenet_int8_vela.tflite',
+      modelSource: 'device',
+      modelFile: '',
+      modelJobId: '',
       topK: 3,
       confidenceMin: 70,
     },
@@ -87,6 +89,7 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
       baudRate: 921600,
       rxPin: 44,
       txPin: 43,
+      rxBufferBytes: 16384,
       includeImage: true,
     },
   },
@@ -172,8 +175,14 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
     description: 'Configure XIAO ESP32S3 WiFi radio (AP or STA)',
     defaultParams: {
       mode: 'AP',
-      ssid: 'Grove_Studio_AP',
-      password: '12345678',
+      apSsid: 'Grove_Studio_AP',
+      apPassword: '12345678',
+      staSsid: '',
+      staPassword: '',
+      channel: 1,
+      hiddenSsid: false,
+      apFallback: true,
+      connectTimeoutSec: 10,
     },
   },
   {
@@ -191,9 +200,18 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
     category: 'outputs',
     description: 'HTTP live JPEG + JSON /api/stream & /api/counts server on ESP32S3',
     defaultParams: {
-      ssid: 'Grove_Studio_AP',
+      wifiMode: 'AP',
+      apSsid: 'Grove_Studio_AP',
+      apPassword: '12345678',
+      staSsid: '',
+      staPassword: '',
       port: 80,
       route: '/api/stream',
+      refreshIntervalMs: 160,
+      enableCors: true,
+      apFallback: true,
+      wifiConnectTimeoutSec: 10,
+      dashboardTitle: 'Grove Vision V2 + XIAO ESP32S3 Live Preview',
     },
   },
   {
@@ -208,6 +226,7 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
       drawTripwire: true,
       drawRoiZone: true,
       strokeWidth: 2,
+      boxColor: '#0078D4',
     },
   },
   {
@@ -217,10 +236,12 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
     description: 'Aim 50Hz LEDC pan servo toward primary tracked object centroid X',
     defaultParams: {
       gpioPin: 2,
+      initialAngle: 90,
       minAngle: 20,
       maxAngle: 160,
       deadbandPx: 14,
       stepGain: 0.28,
+      invertDirection: false,
     },
   },
   {
@@ -232,6 +253,8 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
       gpioPin: 4,
       useTone: false,
       freqHz: 2400,
+      durationMs: 120,
+      activeHigh: true,
       triggerOn: 'detection',
     },
   },
@@ -244,6 +267,7 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
       gpioPin: 3,
       activeHigh: true,
       minScore: 70,
+      holdMs: 0,
     },
   },
   {
@@ -255,6 +279,7 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
       csPin: 21,
       filePath: '/detections.csv',
       logIntervalMs: 1000,
+      includeHeader: true,
     },
   },
   {
@@ -264,6 +289,7 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
     description: 'Emit structured inference, tracks & counter JSON telemetry over XIAO USB Serial',
     defaultParams: {
       baudRate: 115200,
+      intervalMs: 0,
       includePerf: true,
     },
   },
@@ -274,8 +300,12 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
     description: 'POST JSON alert via WiFi HTTPClient on detection, crossing, or ROI match',
     defaultParams: {
       url: 'http://192.168.4.2:3000/api/webhook',
+      method: 'POST',
+      authHeader: '',
       cooldownMs: 3000,
+      timeoutMs: 1500,
       minScore: 75,
+      triggerOn: 'auto',
     },
   },
 ];
@@ -289,6 +319,54 @@ export function createNodeDataFromKind(kind: StudioNodeKind): StudioNodeData {
     params: { ...item.defaultParams },
     showPreview: item.kind === 'camera_ov5647',
   };
+}
+
+export function getNodeRuntimeTarget(kind: StudioNodeKind): {
+  scope: 'grove-ref' | 'transport' | 'esp32';
+  label: string;
+  description: string;
+} {
+  switch (kind) {
+    case 'camera_ov5647':
+    case 'yolo_swift_detector':
+    case 'fomo_detector':
+    case 'pose_estimation':
+    case 'image_classification':
+      return {
+        scope: 'grove-ref',
+        label: 'Grove V2 · Ref',
+        description:
+          'Reference only: the model actually runs on Grove Vision AI V2 (flashed via Train ML or SenseCraft). This block only tells XIAO ESP32S3 how to read and filter the output.',
+      };
+    case 'sscma_uart_client':
+    case 'sscma_i2c_client':
+      return {
+        scope: 'transport',
+        label: 'ESP32 ↔ Grove',
+        description: 'Physical UART/I2C link between XIAO ESP32S3 and Grove Vision AI V2 SSCMA firmware.',
+      };
+    default:
+      return {
+        scope: 'esp32',
+        label: 'XIAO ESP32S3',
+        description: 'Compiled directly into Arduino C++ running on the XIAO ESP32S3.',
+      };
+  }
+}
+
+export function getAiOutputContract(kind: StudioNodeKind): { api: string; label: string } | null {
+  switch (kind) {
+    case 'yolo_swift_detector':
+      return { api: 'AI.boxes()', label: 'Bounding Boxes (x, y, w, h, score, target)' };
+    case 'fomo_detector':
+      return { api: 'AI.boxes()', label: 'Object Centroids / Boxes (x, y, w, h, score, target)' };
+    case 'pose_estimation':
+      return { api: 'AI.keypoints() + AI.points()', label: 'Pose Keypoints & Landmarks' };
+    case 'image_classification':
+      return { api: 'AI.classes()', label: 'Top-K Class Scores (target, score)' };
+    default:
+      return null;
+  }
 }
 
 export const PRESET_NAMES = [
@@ -531,7 +609,15 @@ export function getPresetGraph(presetName: string): {
             id: 'node_wifi',
             type: 'studioNode',
             position: { x: 820, y: 60 },
-            data: { ...createNodeDataFromKind('wifi_ap_station'), params: { mode: 'STA', ssid: 'Factory_WiFi', password: 'changeme' } },
+            data: {
+              ...createNodeDataFromKind('wifi_ap_station'),
+              params: {
+                ...createNodeDataFromKind('wifi_ap_station').params,
+                mode: 'STA',
+                staSsid: 'Factory_WiFi',
+                staPassword: 'changeme',
+              },
+            },
           },
           { id: 'node_webhook', type: 'studioNode', position: { x: 820, y: 230 }, data: createNodeDataFromKind('http_webhook_post') },
           { id: 'node_gpio', type: 'studioNode', position: { x: 820, y: 400 }, data: createNodeDataFromKind('gpio_trigger') },
@@ -750,41 +836,411 @@ export function getPresetGraph(presetName: string): {
   };
 }
 
+const PURE_SOURCE_KINDS = new Set<StudioNodeKind>([
+  'camera_ov5647',
+  'wifi_ap_station',
+]);
+
+const PURE_SINK_KINDS = new Set<StudioNodeKind>([
+  'serial_telemetry_bridge',
+  'sd_card_logger',
+  'http_webhook_post',
+  'buzzer_led_alert',
+  'gpio_trigger',
+  'pwm_servo_tracker',
+  'web_canvas_drawer',
+  'mdns_responder',
+]);
+
+const NETWORK_PROVIDER_KINDS = new Set<StudioNodeKind>([
+  'wifi_ap_station',
+]);
+
+const NETWORK_CONSUMER_KINDS = new Set<StudioNodeKind>([
+  'async_webserver',
+  'http_webhook_post',
+  'mdns_responder',
+]);
+
+const BOX_CONSUMER_KINDS = new Set<StudioNodeKind>([
+  'object_tracker_sort',
+  'object_counter_line',
+  'roi_zone_filter',
+  'pwm_servo_tracker',
+]);
+
+const ALLOWED_PARAM_EXTRA_KEYS = new Set<string>(['modelSizeBytes']);
+
+const PARAM_NUMERIC_BOUNDS: Record<string, [number, number]> = {
+  baudRate: [9600, 4000000],
+  rxPin: [0, 48],
+  txPin: [0, 48],
+  sdaPin: [0, 48],
+  sclPin: [0, 48],
+  gpioPin: [0, 48],
+  csPin: [0, 48],
+  rxBufferBytes: [2048, 65536],
+  clockHz: [50000, 1000000],
+  confidenceMin: [1, 99],
+  minScore: [1, 100],
+  topK: [1, 10],
+  targetClassId: [-1, 1000],
+  maxDetections: [1, 64],
+  xPct: [0, 95],
+  yPct: [0, 95],
+  wPct: [5, 100],
+  hPct: [5, 100],
+  minDwellMs: [0, 600000],
+  maxTracks: [4, 32],
+  iouThresholdPct: [5, 95],
+  maxDistPx: [5, 500],
+  maxMissedFrames: [1, 60],
+  linePosPct: [5, 95],
+  minTrackAge: [1, 30],
+  minFrames: [1, 60],
+  holdMs: [0, 600000],
+  channel: [1, 13],
+  connectTimeoutSec: [3, 60],
+  wifiConnectTimeoutSec: [3, 60],
+  port: [1, 65535],
+  refreshIntervalMs: [50, 5000],
+  strokeWidth: [1, 6],
+  initialAngle: [0, 180],
+  minAngle: [0, 180],
+  maxAngle: [0, 180],
+  deadbandPx: [0, 240],
+  stepGain: [0.01, 5],
+  freqHz: [50, 20000],
+  durationMs: [20, 10000],
+  logIntervalMs: [50, 3600000],
+  intervalMs: [0, 60000],
+  cooldownMs: [100, 3600000],
+  timeoutMs: [250, 30000],
+};
+
+export function nodeAcceptsIncoming(kind: StudioNodeKind): boolean {
+  return !PURE_SOURCE_KINDS.has(kind);
+}
+
+export function nodeAllowsOutgoing(kind: StudioNodeKind): boolean {
+  return !PURE_SINK_KINDS.has(kind);
+}
+
+export function getAllowedConnectionRule(kind: StudioNodeKind): string {
+  if (kind === 'camera_ov5647') return 'source -> ai-ml only';
+  if (kind === 'wifi_ap_station') return 'provider -> async_webserver | http_webhook_post | mdns_responder';
+  if (kind === 'mdns_responder') return 'sink <- async_webserver | wifi_ap_station';
+  if (kind === 'web_canvas_drawer') return 'sink <- async_webserver';
+  if (kind === 'async_webserver') return 'output <- transport | vision-logic | wifi_ap_station; may wire -> web_canvas_drawer | mdns_responder';
+  const cat = NODE_CATALOG.find((c) => c.kind === kind)?.category;
+  if (cat === 'ai-ml') return 'ai-ml <- camera_ov5647; -> transport (uart/i2c) only';
+  if (cat === 'transport') return 'transport <- ai-ml; -> vision-logic | outputs';
+  if (cat === 'vision-logic') return 'logic <- transport | vision-logic; -> vision-logic | outputs';
+  return 'sink <- transport | vision-logic (http_webhook_post also accepts wifi_ap_station)';
+}
+
+export function sanitizeNodeParams(
+  kind: StudioNodeKind,
+  rawParams: Record<string, unknown> | undefined,
+): { sanitized: Record<string, string | number | boolean>; warnings: string[] } {
+  const item = NODE_CATALOG.find((c) => c.kind === kind);
+  if (!item || !rawParams || typeof rawParams !== 'object') {
+    return { sanitized: {}, warnings: [] };
+  }
+  const sanitized: Record<string, string | number | boolean> = {};
+  const warnings: string[] = [];
+
+  for (const [key, val] of Object.entries(rawParams)) {
+    const isKnown = key in item.defaultParams || ALLOWED_PARAM_EXTRA_KEYS.has(key);
+    if (!isKnown) {
+      warnings.push(`ignored unknown param "${key}" on ${kind}`);
+      continue;
+    }
+    const defaultVal = item.defaultParams[key];
+    const expectedType = key === 'modelSizeBytes' ? 'number' : typeof defaultVal;
+
+    if (expectedType === 'boolean') {
+      if (typeof val === 'boolean') {
+        sanitized[key] = val;
+      } else if (val === 'true' || val === 'false') {
+        sanitized[key] = val === 'true';
+      } else {
+        warnings.push(`ignored non-boolean "${key}" on ${kind}`);
+      }
+    } else if (expectedType === 'number') {
+      const n = Number(val);
+      if (!Number.isFinite(n)) {
+        warnings.push(`ignored non-numeric "${key}"="${String(val)}" on ${kind}`);
+        continue;
+      }
+      const bounds = PARAM_NUMERIC_BOUNDS[key];
+      if (bounds) {
+        const clamped = Math.min(bounds[1], Math.max(bounds[0], n));
+        if (clamped !== n) {
+          warnings.push(`clamped "${key}" from ${n} to ${clamped} on ${kind}`);
+        }
+        sanitized[key] = Number.isInteger(defaultVal) || key === 'modelSizeBytes' ? Math.round(clamped) : clamped;
+      } else {
+        sanitized[key] = n;
+      }
+    } else {
+      const s = String(val ?? '');
+      // Guard against AI overwriting secret fields with placeholder redaction text
+      if (
+        (key === 'apPassword' || key === 'staPassword' || key === 'authHeader') &&
+        (s === '***redacted***' || s.includes('redacted'))
+      ) {
+        warnings.push(`preserved existing secret "${key}" on ${kind}`);
+        continue;
+      }
+      sanitized[key] = s;
+    }
+  }
+  return { sanitized, warnings };
+}
+
+export function suggestNodePosition(
+  graph: SerializedGraph,
+  kind: StudioNodeKind,
+): { x: number; y: number } {
+  const cat = NODE_CATALOG.find((c) => c.kind === kind)?.category ?? 'outputs';
+  const colX =
+    cat === 'sources'
+      ? 20
+      : cat === 'ai-ml' || cat === 'transport'
+        ? 290
+        : cat === 'vision-logic'
+          ? 560
+          : 830;
+  const occupiedYs = graph.nodes
+    .filter((n) => Math.abs(n.position.x - colX) < 150)
+    .map((n) => n.position.y);
+  let y = 80;
+  while (occupiedYs.some((oy) => Math.abs(oy - y) < 140) && y < 1200) {
+    y += 170;
+  }
+  return { x: colX, y };
+}
+
+export function redactSecretsInIno(code: string): string {
+  return code
+    .replace(
+      /(#define\s+(?:WIFI_AP_PASSWORD|WIFI_STA_PASSWORD|WIFI_PASSWORD|WEBHOOK_AUTH_HEADER)\s+")([^"]*)(")/g,
+      (_m, p1, val, p3) => (val ? `${p1}***redacted***${p3}` : `${p1}${p3}`),
+    )
+    .replace(
+      /(const\s+char\*\s+(?:AP_PASS|STA_PASS|WIFI_PASS|AUTH_HEADER|WEBHOOK_AUTH)\s*=\s*")([^"]*)(")/g,
+      (_m, p1, val, p3) => (val ? `${p1}***redacted***${p3}` : `${p1}${p3}`),
+    )
+    .replace(/(Authorization["']?\s*,\s*["'])([^"']+)(["'])/gi, '$1***redacted***$3')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***redacted***');
+}
+
+export function inferEdgeContract(
+  sourceKind: StudioNodeKind,
+  targetKind: StudioNodeKind,
+): { signalType: EdgeSignalType; label: string } {
+  if (sourceKind === 'camera_ov5647') {
+    return { signalType: 'csi_frame', label: 'CSI-2 Frame' };
+  }
+  if (sourceKind === 'wifi_ap_station') {
+    return { signalType: 'network', label: 'WiFi Net' };
+  }
+  if (
+    sourceKind === 'yolo_swift_detector' ||
+    sourceKind === 'fomo_detector' ||
+    sourceKind === 'pose_estimation' ||
+    sourceKind === 'image_classification'
+  ) {
+    return { signalType: 'sscma_stream', label: 'SSCMA Model' };
+  }
+  if (sourceKind === 'sscma_uart_client' || sourceKind === 'sscma_i2c_client') {
+    return {
+      signalType: 'sscma_stream',
+      label: sourceKind === 'sscma_i2c_client' ? 'I2C JSON' : 'UART JSON',
+    };
+  }
+  if (sourceKind === 'object_tracker_sort' || sourceKind === 'object_counter_line') {
+    return { signalType: 'tracks', label: sourceKind === 'object_counter_line' ? 'Counts' : 'Tracks' };
+  }
+  if (sourceKind === 'temporal_debounce' || sourceKind === 'roi_zone_filter') {
+    if (
+      targetKind === 'buzzer_led_alert' ||
+      targetKind === 'gpio_trigger' ||
+      targetKind === 'http_webhook_post'
+    ) {
+      return { signalType: 'trigger', label: 'Trigger' };
+    }
+    return { signalType: 'detections', label: sourceKind === 'roi_zone_filter' ? 'ROI Filtered' : 'Debounced' };
+  }
+  if (sourceKind === 'detection_filter') {
+    return { signalType: 'detections', label: 'Detections' };
+  }
+  if (sourceKind === 'async_webserver' && targetKind === 'web_canvas_drawer') {
+    return { signalType: 'data', label: 'Canvas UI' };
+  }
+  if (sourceKind === 'async_webserver' && targetKind === 'mdns_responder') {
+    return { signalType: 'network', label: 'mDNS Host' };
+  }
+  return { signalType: 'data', label: 'Signal' };
+}
+
+export function canConnectNodes(
+  graph: SerializedGraph,
+  sourceId: string,
+  targetId: string,
+  sourceHandle?: string | null,
+  targetHandle?: string | null,
+): { ok: boolean; reason?: string } {
+  if (!sourceId || !targetId) return { ok: false, reason: 'Invalid connection endpoints.' };
+  if (sourceId === targetId) return { ok: false, reason: 'Cannot connect a block to itself.' };
+
+  const sourceNode = graph.nodes.find((n) => n.id === sourceId);
+  const targetNode = graph.nodes.find((n) => n.id === targetId);
+  if (!sourceNode || !targetNode) return { ok: false, reason: 'Endpoint block not found.' };
+
+  const duplicate = graph.edges.some(
+    (e) =>
+      e.source === sourceId &&
+      e.target === targetId &&
+      (e.sourceHandle ?? null) === (sourceHandle ?? null) &&
+      (e.targetHandle ?? null) === (targetHandle ?? null),
+  );
+  if (duplicate) return { ok: false, reason: 'Wire already exists between these blocks.' };
+
+  const srcKind = sourceNode.data.kind;
+  const dstKind = targetNode.data.kind;
+  const srcCat = sourceNode.data.category;
+  const dstCat = targetNode.data.category;
+
+  if (!nodeAcceptsIncoming(dstKind)) {
+    return { ok: false, reason: `"${targetNode.data.title}" is a source/provider and cannot accept incoming wires.` };
+  }
+  if (!nodeAllowsOutgoing(srcKind)) {
+    return { ok: false, reason: `"${sourceNode.data.title}" is a terminal output and cannot wire to another block.` };
+  }
+
+  // Semantic pipeline stage guardrails
+  if (srcKind === 'camera_ov5647' && dstCat !== 'ai-ml') {
+    return {
+      ok: false,
+      reason: 'Camera OV5647 must connect to an AI Inference block (YOLO-Swift, FOMO, Pose, or Classification).',
+    };
+  }
+  if (srcCat === 'ai-ml' && dstCat !== 'transport') {
+    return {
+      ok: false,
+      reason: 'AI Inference blocks must connect to an SSCMA Transport block (UART or I2C Client).',
+    };
+  }
+  if (NETWORK_PROVIDER_KINDS.has(srcKind) && !NETWORK_CONSUMER_KINDS.has(dstKind)) {
+    return {
+      ok: false,
+      reason: 'WiFi AP/Station can only connect to network outputs (WebServer, HTTP Webhook, or mDNS).',
+    };
+  }
+  if (srcCat === 'transport' && dstCat !== 'vision-logic' && dstCat !== 'outputs') {
+    return {
+      ok: false,
+      reason: 'SSCMA Transport must connect forward to a Logic/Tracking or Output block.',
+    };
+  }
+  if (srcCat === 'transport' && dstKind === 'mdns_responder') {
+    return {
+      ok: false,
+      reason: 'Connect mDNS (.local) to XIAO ESP32S3 WebServer or WiFi AP/Station instead of raw transport.',
+    };
+  }
+  if (srcCat === 'transport' && dstKind === 'web_canvas_drawer') {
+    return {
+      ok: false,
+      reason: 'Connect Web Preview Canvas Drawer from XIAO ESP32S3 WebServer.',
+    };
+  }
+  if (srcCat === 'vision-logic' && dstCat !== 'vision-logic' && dstCat !== 'outputs') {
+    return {
+      ok: false,
+      reason: 'Logic/Tracking blocks must wire forward to another Logic block or an Output block.',
+    };
+  }
+  if (srcCat === 'vision-logic' && (dstKind === 'mdns_responder' || dstKind === 'web_canvas_drawer')) {
+    return {
+      ok: false,
+      reason: `"${targetNode.data.title}" attaches to XIAO ESP32S3 WebServer, not a Logic block.`,
+    };
+  }
+  if (srcKind === 'async_webserver' && dstKind !== 'web_canvas_drawer' && dstKind !== 'mdns_responder') {
+    return {
+      ok: false,
+      reason: 'WebServer can only wire out to Web Preview Canvas Drawer or mDNS (.local).',
+    };
+  }
+
+  // Prevent cycles across enabled edges (must remain a DAG)
+  const adj = new Map<string, string[]>();
+  for (const e of graph.edges) {
+    if (e.enabled === false) continue;
+    if (!adj.has(e.source)) adj.set(e.source, []);
+    adj.get(e.source)!.push(e.target);
+  }
+  const visited = new Set<string>();
+  const queue = [targetId];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (cur === sourceId) {
+      return { ok: false, reason: 'Connection would create a feedback cycle in the execution graph.' };
+    }
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    for (const nxt of adj.get(cur) || []) queue.push(nxt);
+  }
+
+  return { ok: true };
+}
+
 export function validateExecutionGraph(graph: SerializedGraph): {
   valid: boolean;
   linkCount: number;
   problems: string[];
 } {
   const problems: string[] = [];
-  const sourceNode = graph.nodes.find((n) => n.data.kind === 'camera_ov5647');
-  const modelNode = graph.nodes.find((n) => n.data.category === 'ai-ml');
-  const transportNode = graph.nodes.find((n) => n.data.category === 'transport');
+  const activeEdges = graph.edges.filter((e) => e.enabled !== false);
+  const camNodes = graph.nodes.filter((n) => n.data.kind === 'camera_ov5647');
+  const modelNodes = graph.nodes.filter((n) => n.data.category === 'ai-ml');
+  const transportNodes = graph.nodes.filter((n) => n.data.category === 'transport');
+  const sourceNode = camNodes[0];
+  const modelNode = modelNodes[0];
+  const transportNode = transportNodes[0];
 
   if (!sourceNode) problems.push('Missing input source node (Camera OV5647 Input).');
+  if (camNodes.length > 1) problems.push('Multiple Camera OV5647 blocks found; keep only one.');
   if (!modelNode) problems.push('Missing AI / Edge ML inference node (YOLO-Swift, FOMO, or Pose).');
   if (!transportNode) problems.push('Missing SSCMA transport node (UART Client or I2C Client).');
+  if (transportNodes.length > 1) {
+    problems.push('Multiple SSCMA Transport blocks found; keep either UART or I2C active to avoid bus conflicts.');
+  }
+
+  const adj = new Map<string, string[]>();
+  for (const edge of activeEdges) {
+    if (!adj.has(edge.source)) adj.set(edge.source, []);
+    adj.get(edge.source)!.push(edge.target);
+  }
+  const reaches = (startId: string, targetId: string): boolean => {
+    const visited = new Set<string>();
+    const queue = [startId];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (cur === targetId) return true;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      for (const nxt of adj.get(cur) || []) {
+        queue.push(nxt);
+      }
+    }
+    return false;
+  };
 
   if (sourceNode && modelNode && transportNode) {
-    const adj = new Map<string, string[]>();
-    for (const edge of graph.edges) {
-      if (!adj.has(edge.source)) adj.set(edge.source, []);
-      adj.get(edge.source)!.push(edge.target);
-    }
-    const reaches = (startId: string, targetId: string): boolean => {
-      const visited = new Set<string>();
-      const queue = [startId];
-      while (queue.length > 0) {
-        const cur = queue.shift()!;
-        if (cur === targetId) return true;
-        if (visited.has(cur)) continue;
-        visited.add(cur);
-        for (const nxt of adj.get(cur) || []) {
-          queue.push(nxt);
-        }
-      }
-      return false;
-    };
-
     if (!reaches(sourceNode.id, modelNode.id)) {
       problems.push('Connect Camera OV5647 Input → AI Inference node.');
     }
@@ -801,6 +1257,16 @@ export function validateExecutionGraph(graph: SerializedGraph): {
       ) {
         problems.push(`Connect SSCMA Transport → ${node.data.title}.`);
       }
+    }
+  }
+
+  // AI output contract compatibility check (e.g. classification has no bounding boxes)
+  if (modelNode?.data.kind === 'image_classification') {
+    const badDownstream = graph.nodes.filter((n) => BOX_CONSUMER_KINDS.has(n.data.kind));
+    for (const bad of badDownstream) {
+      problems.push(
+        `${modelNode.data.title} outputs AI.classes() (scores only), which is incompatible with ${bad.data.title} (requires AI.boxes()).`,
+      );
     }
   }
 
@@ -842,9 +1308,79 @@ export function validateExecutionGraph(graph: SerializedGraph): {
     }
   }
 
+  // Cross-parameter sanity checks (WiFi, Webhook, ROI, Servo)
+  const wifiNode = graph.nodes.find((n) => n.data.kind === 'wifi_ap_station');
+  const webNode = graph.nodes.find((n) => n.data.kind === 'async_webserver');
+  const wifiParams = wifiNode?.data.params ?? webNode?.data.params;
+  if (wifiParams) {
+    const mode = String(
+      wifiNode ? wifiParams.mode ?? 'AP' : wifiParams.wifiMode ?? 'AP',
+    ).toUpperCase();
+    const apPass = String(wifiParams.apPassword ?? wifiParams.password ?? '');
+    const staSsid = String(wifiParams.staSsid ?? wifiParams.ssid ?? '').trim();
+    const apFallback = Boolean(wifiParams.apFallback ?? true);
+    if ((mode === 'AP' || mode === 'AP_STA' || apFallback) && apPass.length > 0 && apPass.length < 8) {
+      problems.push('WiFi AP password must be at least 8 characters (or empty for an open hotspot).');
+    }
+    if ((mode === 'STA' || mode === 'AP_STA') && !staSsid) {
+      problems.push('WiFi STA mode requires a non-empty Router (STA) SSID.');
+    }
+  }
+
+  for (const n of graph.nodes) {
+    if (n.data.kind === 'http_webhook_post') {
+      const url = String(n.data.params.url ?? '').trim();
+      if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
+        problems.push(`${n.data.title} needs a valid http:// or https:// URL.`);
+      }
+    } else if (n.data.kind === 'roi_zone_filter') {
+      const x = Number(n.data.params.xPct ?? 20);
+      const y = Number(n.data.params.yPct ?? 20);
+      const w = Number(n.data.params.wPct ?? 60);
+      const h = Number(n.data.params.hPct ?? 60);
+      if (x + w > 100 || y + h > 100) {
+        problems.push(`${n.data.title} ROI exceeds 100% bounds (x+w=${x + w}%, y+h=${y + h}%).`);
+      }
+    } else if (n.data.kind === 'pwm_servo_tracker') {
+      const minA = Number(n.data.params.minAngle ?? 20);
+      const maxA = Number(n.data.params.maxAngle ?? 160);
+      const initA = Number(n.data.params.initialAngle ?? 90);
+      if (minA >= maxA) {
+        problems.push(`${n.data.title} minAngle (${minA}) must be smaller than maxAngle (${maxA}).`);
+      } else if (initA < minA || initA > maxA) {
+        problems.push(`${n.data.title} initialAngle (${initA}) is outside [${minA}, ${maxA}].`);
+      }
+    }
+  }
+
+  // Cycle detection across enabled edges (guards legacy/imported graphs)
+  {
+    const state = new Map<string, 1 | 2>();
+    let hasCycle = false;
+    const dfs = (id: string) => {
+      if (hasCycle) return;
+      state.set(id, 1);
+      for (const nxt of adj.get(id) || []) {
+        const s = state.get(nxt);
+        if (s === 1) {
+          hasCycle = true;
+          return;
+        }
+        if (!s) dfs(nxt);
+      }
+      state.set(id, 2);
+    };
+    for (const n of graph.nodes) {
+      if (!state.has(n.id)) dfs(n.id);
+    }
+    if (hasCycle) {
+      problems.push('Execution graph contains a cycle. Remove the loop wire to keep a valid DAG.');
+    }
+  }
+
   return {
     valid: problems.length === 0,
-    linkCount: graph.edges.length,
+    linkCount: activeEdges.length,
     problems,
   };
 }
@@ -856,6 +1392,15 @@ function escapeCppString(raw: string): string {
     .replace(/\r/g, '\\r')
     .replace(/\n/g, '\\n')
     .replace(/\t/g, '\\t');
+}
+
+function escapeHtmlText(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function safeInt(raw: unknown, fallback: number, min = -1000000, max = 10000000): number {
@@ -881,6 +1426,7 @@ function parseResolution(resStr: string): [number, number] {
 export function generateArduinoSketch(
   graph: SerializedGraph,
   hardware: HardwareConfig,
+  resolvedClassNames: string[] = [],
 ): string {
   const camNode = graph.nodes.find((n) => n.data.kind === 'camera_ov5647');
   const aiNode = graph.nodes.find((n) => n.data.category === 'ai-ml');
@@ -894,6 +1440,7 @@ export function generateArduinoSketch(
   if (activeTransportNode) {
     const adj = new Map<string, string[]>();
     for (const edge of graph.edges) {
+      if (edge.enabled === false) continue;
       if (!adj.has(edge.source)) adj.set(edge.source, []);
       adj.get(edge.source)!.push(edge.target);
     }
@@ -943,6 +1490,7 @@ export function generateArduinoSketch(
   const baudRate = safeInt(uartNode?.data.params.baudRate ?? hardware.baudRate ?? 921600, 921600, 9600, 4000000);
   const rxPin = safeInt(uartNode?.data.params.rxPin ?? hardware.uartRxPin ?? 44, 44, 0, 48);
   const txPin = safeInt(uartNode?.data.params.txPin ?? hardware.uartTxPin ?? 43, 43, 0, 48);
+  const uartRxBufferBytes = safeInt(uartNode?.data.params.rxBufferBytes ?? 16384, 16384, 2048, 65536);
   const includeImage = !useI2c && Boolean(uartNode?.data.params.includeImage ?? true);
 
   const sdaPin = safeInt(i2cNode?.data.params.sdaPin ?? hardware.i2cSdaPin ?? 5, 5, 0, 48);
@@ -959,21 +1507,93 @@ export function generateArduinoSketch(
       : 0x62
   ).toString(16)}`;
 
-  const ssid = escapeCppString(
-    String(webNode?.data.params.ssid ?? wifiNode?.data.params.ssid ?? hardware.wifiSsid ?? 'Grove_Studio_AP'),
+  const pickNonEmptyParam = (...vals: unknown[]): string | undefined => {
+    for (const v of vals) {
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        return String(v);
+      }
+    }
+    return undefined;
+  };
+  // WiFi single source of truth: wifi_ap_station overrides async_webserver when present
+  const wifiSource = wifiNode?.data.params ?? webNode?.data.params ?? {};
+  const wifiModeRaw = String(
+    wifiNode
+      ? wifiNode.data.params.mode ?? hardware.wifiMode ?? 'AP'
+      : webNode?.data.params.wifiMode ?? hardware.wifiMode ?? 'AP',
+  ).toUpperCase();
+  const wifiMode: 'AP' | 'STA' | 'AP_STA' =
+    wifiModeRaw === 'STA' || wifiModeRaw === 'AP_STA' ? wifiModeRaw : 'AP';
+
+  const rawApSsid = pickNonEmptyParam(
+    wifiSource.apSsid,
+    wifiSource.ssid,
+    hardware.wifiSsid,
+    'Grove_Studio_AP',
+  )!;
+  const rawApPass = String(
+    wifiSource.apPassword !== undefined
+      ? wifiSource.apPassword
+      : wifiSource.password !== undefined
+        ? wifiSource.password
+        : hardware.wifiPassword ?? '12345678',
   );
-  const wifiPass = escapeCppString(
-    String(wifiNode?.data.params.password ?? hardware.wifiPassword ?? '12345678'),
+  const rawStaSsid = pickNonEmptyParam(
+    wifiSource.staSsid,
+    wifiSource.ssid,
+    hardware.wifiSsid,
+    '',
+  ) ?? '';
+  const rawStaPass = String(
+    wifiSource.staPassword !== undefined
+      ? wifiSource.staPassword
+      : wifiSource.password !== undefined
+        ? wifiSource.password
+        : hardware.wifiPassword ?? '',
   );
-  const wifiMode = String(wifiNode?.data.params.mode ?? hardware.wifiMode ?? 'AP');
+  const apSsid = escapeCppString(rawApSsid);
+  const apPass = escapeCppString(rawApPass);
+  const staSsid = escapeCppString(rawStaSsid);
+  const staPass = escapeCppString(rawStaPass);
+
+  const wifiChannel = safeInt(wifiNode?.data.params.channel ?? 1, 1, 1, 13);
+  const wifiHiddenSsid = Boolean(wifiNode?.data.params.hiddenSsid ?? false);
+  const wifiApFallback = Boolean(
+    wifiNode
+      ? wifiNode.data.params.apFallback ?? true
+      : webNode?.data.params.apFallback ?? true,
+  );
+  const wifiConnectTimeoutMs =
+    safeInt(
+      wifiNode
+        ? wifiNode.data.params.connectTimeoutSec ?? 10
+        : webNode?.data.params.wifiConnectTimeoutSec ?? 10,
+      10,
+      3,
+      60,
+    ) * 1000;
   const port = safeInt(webNode?.data.params.port ?? hardware.webServerPort ?? 80, 80, 1, 65535);
   const streamRouteRaw = String(webNode?.data.params.route ?? '/api/stream').trim() || '/api/stream';
   const streamRoute = escapeCppString(streamRouteRaw.startsWith('/') ? streamRouteRaw : `/${streamRouteRaw}`);
+  const webRefreshIntervalMs = safeInt(webNode?.data.params.refreshIntervalMs ?? 160, 160, 50, 5000);
+  const webEnableCors = Boolean(webNode?.data.params.enableCors ?? true);
+  const dashboardTitleRaw =
+    String(webNode?.data.params.dashboardTitle ?? 'Grove Vision V2 + XIAO ESP32S3 Live Preview').trim() ||
+    'Grove Vision V2 + XIAO ESP32S3 Live Preview';
+  const dashboardTitleHtml = escapeHtmlText(dashboardTitleRaw);
 
-  const modelFile = String(aiNode?.data.params.modelFile ?? hardware.selectedModelName);
+  const modelSource = String(aiNode?.data.params.modelSource ?? 'device');
+  const modelFileRaw = String(aiNode?.data.params.modelFile ?? '').trim();
+  const modelRefLabel =
+    modelFileRaw ||
+    (modelSource === 'device' ? 'On-device model (Grove Vision AI V2 slot)' : hardware.selectedModelName || 'unspecified');
+  const cleanClassNames = resolvedClassNames
+    .map((c) => String(c).trim())
+    .filter(Boolean);
   const confMin = safeInt(filterNode?.data.params.minScore ?? aiNode?.data.params.confidenceMin ?? 65, 65, 0, 100);
   const gpioMinScore = safeInt(gpioNode?.data.params.minScore ?? confMin, confMin, 0, 100);
   const serialBaud = safeInt(serialNode?.data.params.baudRate ?? 115200, 115200, 9600, 2000000);
+  const serialIntervalMs = safeInt(serialNode?.data.params.intervalMs ?? 0, 0, 0, 60000);
   const resolution = String(camNode?.data.params.resolution ?? hardware.inputResolution ?? '240x240');
   const [frameW, frameH] = parseResolution(resolution);
 
@@ -1002,11 +1622,14 @@ export function generateArduinoSketch(
   const drawTripwire = Boolean(drawerNode?.data.params.drawTripwire ?? Boolean(counterNode));
   const drawRoiZone = Boolean(drawerNode?.data.params.drawRoiZone ?? Boolean(roiNode));
   const strokeWidth = safeInt(drawerNode?.data.params.strokeWidth ?? 2, 2, 1, 6);
+  const rawBoxColor = String(drawerNode?.data.params.boxColor ?? '#0078D4').trim();
+  const boxColor = /^#[0-9a-fA-F]{6}$/.test(rawBoxColor) ? rawBoxColor : '#0078D4';
 
   const lines: string[] = [
     '// Generated deterministically by Grove Vision Studio',
     `// Target Board: Seeed Studio XIAO ESP32S3 + Grove Vision AI Module V2 (${frameW}x${frameH})`,
-    `// Active Vela Model: ${modelFile}`,
+    `// Model Reference (runs on Grove Vision AI V2): ${modelRefLabel}`,
+    `// Class Labels: ${cleanClassNames.length > 0 ? cleanClassNames.join(', ') : '(generic class_N)'}`,
     '',
     '#include <Arduino.h>',
     '#include <Seeed_Arduino_SSCMA.h>',
@@ -1038,6 +1661,40 @@ export function generateArduinoSketch(
   lines.push('');
   lines.push(`const int FRAME_W = ${frameW};`);
   lines.push(`const int FRAME_H = ${frameH};`);
+  if (cleanClassNames.length > 0) {
+    lines.push(
+      `const char* const CLASS_NAMES[] = { ${cleanClassNames.map((n) => `"${escapeCppString(n)}"`).join(', ')} };`,
+    );
+    lines.push(`const int NUM_CLASS_NAMES = ${cleanClassNames.length};`);
+  } else {
+    lines.push('const char* const CLASS_NAMES[] = { nullptr };');
+    lines.push('const int NUM_CLASS_NAMES = 0;');
+  }
+  lines.push('String classLabel(int target) {');
+  lines.push('  if (target >= 0 && target < NUM_CLASS_NAMES && CLASS_NAMES[target] != nullptr) return String(CLASS_NAMES[target]);');
+  lines.push('  return "class_" + String(target);');
+  lines.push('}');
+  lines.push('String jsonEscape(const String& s) {');
+  lines.push('  String out; out.reserve(s.length() + 4);');
+  lines.push('  for (size_t i = 0; i < s.length(); i++) {');
+  lines.push('    char c = s[i];');
+  lines.push('    if (c == \'\\\\\' || c == \'\\"\') { out += \'\\\\\'; out += c; }');
+  lines.push('    else if (c == \'\\n\') out += "\\\\n";');
+  lines.push('    else if (c == \'\\r\') out += "\\\\r";');
+  lines.push('    else if (c == \'\\t\') out += "\\\\t";');
+  lines.push('    else out += c;');
+  lines.push('  }');
+  lines.push('  return out;');
+  lines.push('}');
+  lines.push('String csvEscape(const String& s) {');
+  lines.push('  String out = "\\"";');
+  lines.push('  for (size_t i = 0; i < s.length(); i++) {');
+  lines.push('    if (s[i] == \'\\"\') out += "\\"\\"";');
+  lines.push('    else out += s[i];');
+  lines.push('  }');
+  lines.push('  out += "\\"";');
+  lines.push('  return out;');
+  lines.push('}');
   lines.push('SSCMA AI;');
 
   lines.push('');
@@ -1128,13 +1785,23 @@ export function generateArduinoSketch(
   }
 
   if (servoNode) {
+    const servoMinDeg = safeInt(servoNode.data.params.minAngle ?? 20, 20, 0, 180);
+    const servoMaxDeg = safeInt(servoNode.data.params.maxAngle ?? 160, 160, 0, 180);
+    const servoInitDeg = safeInt(
+      servoNode.data.params.initialAngle ?? 90,
+      90,
+      Math.min(servoMinDeg, servoMaxDeg),
+      Math.max(servoMinDeg, servoMaxDeg),
+    );
+    const servoInvert = Boolean(servoNode.data.params.invertDirection ?? false);
     lines.push(`// @node ${servoNode.id}`);
     lines.push(`const int SERVO_PIN = ${safeInt(servoNode.data.params.gpioPin ?? 2, 2, 0, 48)};`);
-    lines.push(`const int SERVO_MIN_DEG = ${safeInt(servoNode.data.params.minAngle ?? 20, 20, 0, 180)};`);
-    lines.push(`const int SERVO_MAX_DEG = ${safeInt(servoNode.data.params.maxAngle ?? 160, 160, 0, 180)};`);
+    lines.push(`const int SERVO_MIN_DEG = ${servoMinDeg};`);
+    lines.push(`const int SERVO_MAX_DEG = ${servoMaxDeg};`);
     lines.push(`const int SERVO_DEADBAND_PX = ${safeInt(servoNode.data.params.deadbandPx ?? 14, 14, 0, 240)};`);
     lines.push(`const float SERVO_STEP_GAIN = ${safeFloat(servoNode.data.params.stepGain ?? 0.28, 0.28, 0.01, 5.0).toFixed(3)}f;`);
-    lines.push('float currentServoDeg = 90.0f;');
+    lines.push(`const bool SERVO_INVERT = ${servoInvert ? 'true' : 'false'};`);
+    lines.push(`float currentServoDeg = ${servoInitDeg}.0f;`);
     lines.push('void writeServoAngle(float deg) {');
     lines.push('  float clamped = constrain(deg, (float)SERVO_MIN_DEG, (float)SERVO_MAX_DEG);');
     lines.push('  uint32_t us = (uint32_t)(500.0f + (clamped / 180.0f) * 2000.0f);');
@@ -1152,12 +1819,19 @@ export function generateArduinoSketch(
     lines.push(`const int ALERT_PIN = ${safeInt(alertNode.data.params.gpioPin ?? 4, 4, 0, 48)};`);
     lines.push(`const bool ALERT_USE_TONE = ${Boolean(alertNode.data.params.useTone ?? false) ? 'true' : 'false'};`);
     lines.push(`const int ALERT_FREQ_HZ = ${safeInt(alertNode.data.params.freqHz ?? 2400, 2400, 50, 20000)};`);
+    lines.push(`const unsigned long ALERT_DURATION_MS = ${safeInt(alertNode.data.params.durationMs ?? 120, 120, 20, 10000)};`);
+    lines.push(`const bool ALERT_ACTIVE_HIGH = ${Boolean(alertNode.data.params.activeHigh ?? true) ? 'true' : 'false'};`);
     lines.push('unsigned long alertOffAtMs = 0;');
   }
 
   if (gpioNode) {
+    const gpioHoldMs = safeInt(gpioNode.data.params.holdMs ?? 0, 0, 0, 600000);
     lines.push(`// @node ${gpioNode.id}`);
     lines.push(`const int TRIGGER_PIN = ${safeInt(gpioNode.data.params.gpioPin ?? 3, 3, 0, 48)};`);
+    lines.push(`const unsigned long TRIGGER_HOLD_MS = ${gpioHoldMs};`);
+    if (gpioHoldMs > 0) {
+      lines.push('unsigned long triggerHoldUntilMs = 0;');
+    }
   }
 
   if (sdNode) {
@@ -1169,11 +1843,19 @@ export function generateArduinoSketch(
     lines.push('unsigned long lastSdLogMs = 0;');
   }
 
+  if (serialNode && serialIntervalMs > 0) {
+    lines.push(`// @node ${serialNode.id}`);
+    lines.push(`const unsigned long SERIAL_LOG_INTERVAL_MS = ${serialIntervalMs};`);
+    lines.push('unsigned long lastSerialLogMs = 0;');
+  }
+
   if (webhookNode) {
     lines.push(`// @node ${webhookNode.id}`);
     lines.push(`const char* WEBHOOK_URL = "${escapeCppString(String(webhookNode.data.params.url ?? ''))}";`);
+    lines.push(`const char* WEBHOOK_AUTH_HEADER = "${escapeCppString(String(webhookNode.data.params.authHeader ?? '').trim())}";`);
     lines.push('unsigned long lastWebhookMs = 0;');
     lines.push(`const unsigned long WEBHOOK_COOLDOWN_MS = ${safeInt(webhookNode.data.params.cooldownMs ?? 3000, 3000, 100, 3600000)};`);
+    lines.push(`const int WEBHOOK_TIMEOUT_MS = ${safeInt(webhookNode.data.params.timeoutMs ?? 1500, 1500, 200, 15000)};`);
   }
 
   if (enableTracker) {
@@ -1279,15 +1961,17 @@ export function generateArduinoSketch(
   }
 
   if (gpioNode) {
+    const activeHigh = Boolean(gpioNode.data.params.activeHigh ?? true);
     lines.push(`  // @node ${gpioNode.id}`);
     lines.push('  pinMode(TRIGGER_PIN, OUTPUT);');
-    lines.push('  digitalWrite(TRIGGER_PIN, LOW);');
+    lines.push(`  digitalWrite(TRIGGER_PIN, ${activeHigh ? 'LOW' : 'HIGH'});`);
   }
 
   if (alertNode) {
+    const alertActiveHigh = Boolean(alertNode.data.params.activeHigh ?? true);
     lines.push(`  // @node ${alertNode.id}`);
     lines.push('  pinMode(ALERT_PIN, OUTPUT);');
-    lines.push('  digitalWrite(ALERT_PIN, LOW);');
+    lines.push(`  digitalWrite(ALERT_PIN, ${alertActiveHigh ? 'LOW' : 'HIGH'});`);
   }
 
   if (servoNode) {
@@ -1302,12 +1986,15 @@ export function generateArduinoSketch(
   }
 
   if (sdNode) {
+    const sdIncludeHeader = Boolean(sdNode.data.params.includeHeader ?? true);
     lines.push(`  // @node ${sdNode.id}`);
     lines.push('  sdReady = SD.begin(SD_CS_PIN);');
-    lines.push('  if (sdReady && !SD.exists(SD_LOG_PATH)) {');
-    lines.push('    File f = SD.open(SD_LOG_PATH, FILE_WRITE);');
-    lines.push('    if (f) { f.println("millis,detections,count_in,count_out,roi_triggered,top_class,top_score,top_x,top_y"); f.close(); }');
-    lines.push('  }');
+    if (sdIncludeHeader) {
+      lines.push('  if (sdReady && !SD.exists(SD_LOG_PATH)) {');
+      lines.push('    File f = SD.open(SD_LOG_PATH, FILE_WRITE);');
+      lines.push('    if (f) { f.println("millis,detections,count_in,count_out,roi_triggered,top_class,top_score,top_x,top_y"); f.close(); }');
+      lines.push('  }');
+    }
   }
 
   if (useI2c && i2cNode) {
@@ -1320,7 +2007,7 @@ export function generateArduinoSketch(
     lines.push('  }');
   } else {
     lines.push(`  // @node ${uartNode?.id ?? 'transport_uart'}`);
-    lines.push('  GroveSerial.setRxBufferSize(16384);');
+    lines.push(`  GroveSerial.setRxBufferSize(${uartRxBufferBytes});`);
     lines.push(`  GroveSerial.begin(${baudRate}, SERIAL_8N1, ${rxPin}, ${txPin});`);
     lines.push(`  while (!AI.begin(&GroveSerial, -1, ${baudRate})) {`);
     lines.push('    Serial.println("[SSCMA] Waiting for Grove Vision V2 over UART...");');
@@ -1329,19 +2016,53 @@ export function generateArduinoSketch(
   }
 
   if (enableWeb || wifiNode || webhookNode || mdnsNode) {
+    const apPassArg = rawApPass.length >= 8 ? `"${apPass}"` : 'NULL';
     lines.push(`  // @node ${wifiNode?.id ?? webNode?.id ?? webhookNode?.id ?? 'wifi'}`);
-    if (wifiMode === 'STA') {
+    if (wifiMode === 'AP_STA') {
+      lines.push('  WiFi.mode(WIFI_AP_STA);');
+      lines.push(`  WiFi.softAP("${apSsid}", ${apPassArg}, ${wifiChannel}, ${wifiHiddenSsid ? 1 : 0});`);
+      lines.push('  Serial.print("[WiFi AP] IP: ");');
+      lines.push('  Serial.println(WiFi.softAPIP());');
+      if (rawStaSsid) {
+        lines.push(`  WiFi.begin("${staSsid}", "${staPass}");`);
+        lines.push('  unsigned long wifiWaitStart = millis();');
+        lines.push(`  while (WiFi.status() != WL_CONNECTED && millis() - wifiWaitStart < ${wifiConnectTimeoutMs}) {`);
+        lines.push('    delay(250);');
+        lines.push('  }');
+        lines.push('  if (WiFi.status() == WL_CONNECTED) {');
+        lines.push('    Serial.print("[WiFi STA] IP: ");');
+        lines.push('    Serial.println(WiFi.localIP());');
+        lines.push('  } else {');
+        lines.push('    Serial.println("[WiFi STA] Not connected; AP remains active.");');
+        lines.push('  }');
+      } else {
+        lines.push('  Serial.println("[WiFi STA] staSsid is empty; AP remains active.");');
+      }
+    } else if (wifiMode === 'STA') {
       lines.push('  WiFi.mode(WIFI_STA);');
-      lines.push(`  WiFi.begin("${ssid}", "${wifiPass}");`);
+      lines.push(`  WiFi.begin("${staSsid}", "${staPass}");`);
       lines.push('  unsigned long wifiWaitStart = millis();');
-      lines.push('  while (WiFi.status() != WL_CONNECTED && millis() - wifiWaitStart < 10000) {');
+      lines.push(`  while (WiFi.status() != WL_CONNECTED && millis() - wifiWaitStart < ${wifiConnectTimeoutMs}) {`);
       lines.push('    delay(250);');
       lines.push('  }');
-      lines.push('  Serial.print("[WiFi STA] IP: ");');
-      lines.push('  Serial.println(WiFi.localIP());');
+      if (wifiApFallback) {
+        lines.push('  if (WiFi.status() == WL_CONNECTED) {');
+        lines.push('    Serial.print("[WiFi STA] IP: ");');
+        lines.push('    Serial.println(WiFi.localIP());');
+        lines.push('  } else {');
+        lines.push('    Serial.println("[WiFi STA] Timeout -> starting fallback SoftAP...");');
+        lines.push('    WiFi.mode(WIFI_AP);');
+        lines.push(`    WiFi.softAP("${apSsid}", ${apPassArg}, ${wifiChannel}, ${wifiHiddenSsid ? 1 : 0});`);
+        lines.push('    Serial.print("[WiFi AP] IP: ");');
+        lines.push('    Serial.println(WiFi.softAPIP());');
+        lines.push('  }');
+      } else {
+        lines.push('  Serial.print("[WiFi STA] IP: ");');
+        lines.push('  Serial.println(WiFi.localIP());');
+      }
     } else {
       lines.push('  WiFi.mode(WIFI_AP);');
-      lines.push(`  WiFi.softAP("${ssid}", "${wifiPass}");`);
+      lines.push(`  WiFi.softAP("${apSsid}", ${apPassArg}, ${wifiChannel}, ${wifiHiddenSsid ? 1 : 0});`);
       lines.push('  Serial.print("[WiFi AP] IP: ");');
       lines.push('  Serial.println(WiFi.softAPIP());');
     }
@@ -1358,11 +2079,15 @@ export function generateArduinoSketch(
   if (enableWeb) {
     lines.push(`  // @node ${webNode?.id ?? drawerNode?.id ?? 'web_server'}`);
     lines.push(`  server.on("${streamRoute}", HTTP_GET, []() {`);
-    lines.push('    server.sendHeader("Access-Control-Allow-Origin", "*");');
+    if (webEnableCors) {
+      lines.push('    server.sendHeader("Access-Control-Allow-Origin", "*");');
+    }
     lines.push('    server.send(200, "application/json", latestPayloadJson);');
     lines.push('  });');
     lines.push('  server.on("/api/counts", HTTP_GET, []() {');
-    lines.push('    server.sendHeader("Access-Control-Allow-Origin", "*");');
+    if (webEnableCors) {
+      lines.push('    server.sendHeader("Access-Control-Allow-Origin", "*");');
+    }
     lines.push('    server.send(200, "application/json", latestCountsJson);');
     lines.push('  });');
     lines.push('  server.on("/", HTTP_GET, []() {');
@@ -1379,8 +2104,9 @@ export function generateArduinoSketch(
       : 'null';
 
     const drawSkeleton = Boolean(aiNode?.data.params.drawSkeleton ?? true);
+    const classNamesJs = JSON.stringify(cleanClassNames).replace(/</g, '\\u003c');
     const dashboardHtml =
-      `<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>XIAO ESP32S3 Vision Preview</title></head><body style='margin:0;padding:16px;font-family:Segoe UI,sans-serif;background:#faf9f8;color:#201f1e'><h3 style='margin:0 0 8px'>Grove Vision V2 + XIAO ESP32S3 Live Preview</h3><div id='hud' style='font:600 13px monospace;margin-bottom:8px;color:#0078d4'>Waiting for stream...</div><canvas id='c' width='${frameW}' height='${frameH}' style='width:360px;height:360px;background:#fff;border:1px solid #d2d0ce;border-radius:6px'></canvas><script>const cv=document.getElementById('c'),cx=cv.getContext('2d'),hud=document.getElementById('hud'),img=new Image();const ROI=${roiJsCfg},LINE=${lineJsCfg},D_BOX=${drawBoxes},D_SKEL=${drawSkeleton},D_ID=${drawTrackIds},D_TR=${drawTrails},D_LN=${drawTripwire},D_ROI=${drawRoiZone},LW=${strokeWidth};const PL=[[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]];img.onload=()=>{cx.drawImage(img,0,0,cv.width,cv.height);draw();};let lastData=null;function draw(){if(!lastData)return;if(D_ROI&&ROI){cx.fillStyle=lastData.roi?'rgba(209,52,56,0.18)':'rgba(0,120,212,0.10)';cx.fillRect(ROI.x,ROI.y,ROI.w,ROI.h);cx.strokeStyle=lastData.roi?'#d13438':'#0078d4';cx.lineWidth=1.5;cx.strokeRect(ROI.x,ROI.y,ROI.w,ROI.h);}if(D_LN&&LINE){cx.strokeStyle='#ffb900';cx.lineWidth=2;cx.setLineDash([5,4]);cx.beginPath();if(LINE.vert){cx.moveTo(LINE.pos,0);cx.lineTo(LINE.pos,cv.height);}else{cx.moveTo(0,LINE.pos);cx.lineTo(cv.width,LINE.pos);}cx.stroke();cx.setLineDash([]);}if(D_BOX){(lastData.boxes||[]).forEach(b=>{cx.strokeStyle='#0078d4';cx.lineWidth=LW;cx.strokeRect(b.x-b.w/2,b.y-b.h/2,b.w,b.h);cx.fillStyle='#0078d4';cx.fillRect(b.x-b.w/2,Math.max(0,b.y-b.h/2-14),68,14);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('C'+b.target+' '+b.score+'%',b.x-b.w/2+3,Math.max(10,b.y-b.h/2-3));});(lastData.points||[]).forEach(pt=>{cx.beginPath();cx.arc(pt.x,pt.y,3.5,0,Math.PI*2);cx.fillStyle='#008272';cx.fill();});if(D_SKEL){(lastData.keypoints||[]).forEach(kp=>{PL.forEach(([a,b])=>{const p=kp[a],q=kp[b];if(p&&q){cx.beginPath();cx.moveTo(p[0],p[1]);cx.lineTo(q[0],q[1]);cx.strokeStyle='#10b981';cx.lineWidth=1.5;cx.stroke();}});kp.forEach(p=>{cx.beginPath();cx.arc(p[0],p[1],2.5,0,Math.PI*2);cx.fillStyle='#0078d4';cx.fill();});});}(lastData.classes||[]).slice(0,3).forEach((cl,idx)=>{cx.fillStyle='#8764b8';cx.fillRect(6,cv.height-22-idx*18,120,16);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('C'+cl.target+': '+cl.score+'%',10,cv.height-10-idx*18);});}(lastData.tracks||[]).forEach(t=>{if(D_TR&&t.trail&&t.trail.length>1){cx.strokeStyle='#107c10';cx.lineWidth=1.5;cx.beginPath();t.trail.forEach((p,i)=>i?cx.lineTo(p[0],p[1]):cx.moveTo(p[0],p[1]));cx.stroke();}if(D_ID){cx.fillStyle='#107c10';cx.fillRect(t.x-14,Math.min(cv.height-14,t.y+4),30,13);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('#'+t.id,t.x-11,Math.min(cv.height-4,t.y+14));}});}setInterval(async()=>{try{const r=await fetch('${streamRoute}');lastData=await r.json();const c=lastData.counts||{};const cl=(lastData.classes||[])[0];hud.textContent='NPU:'+(lastData.infer_ms||0)+'ms | Det:'+(lastData.boxes||[]).length+(cl?' | Top C'+cl.target+':'+cl.score+'%':'')+(c.in!==undefined?' | IN:'+c.in+' OUT:'+c.out+' Active:'+c.active:'');if(lastData.image){img.src='data:image/jpeg;base64,'+lastData.image;}else{cx.clearRect(0,0,cv.width,cv.height);draw();}}catch(e){}},160);</script></body></html>`;
+      `<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>${dashboardTitleHtml}</title></head><body style='margin:0;padding:16px;font-family:Segoe UI,sans-serif;background:#faf9f8;color:#201f1e'><h3 style='margin:0 0 8px'>${dashboardTitleHtml}</h3><div id='hud' style='font:600 13px monospace;margin-bottom:8px;color:${boxColor}'>Waiting for stream...</div><canvas id='c' width='${frameW}' height='${frameH}' style='width:360px;height:360px;background:#fff;border:1px solid #d2d0ce;border-radius:6px'></canvas><script>const cv=document.getElementById('c'),cx=cv.getContext('2d'),hud=document.getElementById('hud'),img=new Image();const CN=${classNamesJs},LBL=t=>CN[t]||('class_'+t);const ROI=${roiJsCfg},LINE=${lineJsCfg},D_BOX=${drawBoxes},D_SKEL=${drawSkeleton},D_ID=${drawTrackIds},D_TR=${drawTrails},D_LN=${drawTripwire},D_ROI=${drawRoiZone},LW=${strokeWidth},BC='${boxColor}';const PL=[[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]];img.onload=()=>{cx.drawImage(img,0,0,cv.width,cv.height);draw();};let lastData=null;function draw(){if(!lastData)return;if(D_ROI&&ROI){cx.fillStyle=lastData.roi?'rgba(209,52,56,0.18)':'rgba(0,120,212,0.10)';cx.fillRect(ROI.x,ROI.y,ROI.w,ROI.h);cx.strokeStyle=lastData.roi?'#d13438':BC;cx.lineWidth=1.5;cx.strokeRect(ROI.x,ROI.y,ROI.w,ROI.h);}if(D_LN&&LINE){cx.strokeStyle='#ffb900';cx.lineWidth=2;cx.setLineDash([5,4]);cx.beginPath();if(LINE.vert){cx.moveTo(LINE.pos,0);cx.lineTo(LINE.pos,cv.height);}else{cx.moveTo(0,LINE.pos);cx.lineTo(cv.width,LINE.pos);}cx.stroke();cx.setLineDash([]);}if(D_BOX){(lastData.boxes||[]).forEach(b=>{const tx=LBL(b.target)+' '+b.score+'%';cx.strokeStyle=BC;cx.lineWidth=LW;cx.strokeRect(b.x-b.w/2,b.y-b.h/2,b.w,b.h);cx.font='bold 10px monospace';const tw=cx.measureText(tx).width+8;cx.fillStyle=BC;cx.fillRect(b.x-b.w/2,Math.max(0,b.y-b.h/2-14),tw,14);cx.fillStyle='#fff';cx.fillText(tx,b.x-b.w/2+4,Math.max(10,b.y-b.h/2-3));});(lastData.points||[]).forEach(pt=>{cx.beginPath();cx.arc(pt.x,pt.y,3.5,0,Math.PI*2);cx.fillStyle='#008272';cx.fill();});if(D_SKEL){(lastData.keypoints||[]).forEach(kp=>{PL.forEach(([a,b])=>{const p=kp[a],q=kp[b];if(p&&q){cx.beginPath();cx.moveTo(p[0],p[1]);cx.lineTo(q[0],q[1]);cx.strokeStyle='#10b981';cx.lineWidth=1.5;cx.stroke();}});kp.forEach(p=>{cx.beginPath();cx.arc(p[0],p[1],2.5,0,Math.PI*2);cx.fillStyle=BC;cx.fill();});});}(lastData.classes||[]).slice(0,3).forEach((cl,idx)=>{cx.fillStyle='#8764b8';cx.fillRect(6,cv.height-22-idx*18,128,16);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText(LBL(cl.target)+': '+cl.score+'%',10,cv.height-10-idx*18);});}(lastData.tracks||[]).forEach(t=>{if(D_TR&&t.trail&&t.trail.length>1){cx.strokeStyle='#107c10';cx.lineWidth=1.5;cx.beginPath();t.trail.forEach((p,i)=>i?cx.lineTo(p[0],p[1]):cx.moveTo(p[0],p[1]));cx.stroke();}if(D_ID){cx.fillStyle='#107c10';cx.fillRect(t.x-14,Math.min(cv.height-14,t.y+4),30,13);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('#'+t.id,t.x-11,Math.min(cv.height-4,t.y+14));}});}setInterval(async()=>{try{const r=await fetch('${streamRoute}');lastData=await r.json();const c=lastData.counts||{};const cl=(lastData.classes||[])[0];hud.textContent='NPU:'+(lastData.infer_ms||0)+'ms | Det:'+(lastData.boxes||[]).length+(cl?' | Top '+LBL(cl.target)+':'+cl.score+'%':'')+(c.in!==undefined?' | IN:'+c.in+' OUT:'+c.out+' Active:'+c.active:'');if(lastData.image){img.src='data:image/jpeg;base64,'+lastData.image;}else{cx.clearRect(0,0,cv.width,cv.height);draw();}}catch(e){}},${webRefreshIntervalMs});</script></body></html>`;
 
     lines.push(`    String html = "${escapeCppString(dashboardHtml)}";`);
     lines.push('    server.send(200, "text/html", html);');
@@ -1499,7 +2225,7 @@ export function generateArduinoSketch(
     lines.push('      auto &cls = AI.classes()[i];');
     lines.push(`      if ((int)cls.score >= ${confMin}) clsMatch = true;`);
     lines.push('      if (i > 0) classesJson += ",";');
-    lines.push('      classesJson += "{\\"target\\":" + String((int)cls.target) + ",\\"score\\":" + String((int)cls.score) + "}";');
+    lines.push('      classesJson += "{\\"target\\":" + String((int)cls.target) + ",\\"label\\":\\"" + jsonEscape(classLabel((int)cls.target)) + "\\",\\"score\\":" + String((int)cls.score) + "}";');
     lines.push('    }');
     lines.push('    classesJson += "]";');
     lines.push('    bool triggerMatch = clsMatch || !dets.empty();');
@@ -1534,7 +2260,7 @@ export function generateArduinoSketch(
   lines.push('    for (int i = 0; i < (int)dets.size(); i++) {');
   lines.push('      const auto& d = dets[i];');
   lines.push('      if (i > 0) boxesJson += ",";');
-  lines.push('      boxesJson += "{\\"x\\":" + String(d.x) + ",\\"y\\":" + String(d.y) + ",\\"w\\":" + String(d.w) + ",\\"h\\":" + String(d.h) + ",\\"score\\":" + String(d.score) + ",\\"target\\":" + String(d.target) + "}";');
+  lines.push('      boxesJson += "{\\"x\\":" + String(d.x) + ",\\"y\\":" + String(d.y) + ",\\"w\\":" + String(d.w) + ",\\"h\\":" + String(d.h) + ",\\"score\\":" + String(d.score) + ",\\"target\\":" + String(d.target) + ",\\"label\\":\\"" + jsonEscape(classLabel(d.target)) + "\\"}";');
   lines.push('    }');
   lines.push('    boxesJson += "]";');
 
@@ -1566,7 +2292,8 @@ export function generateArduinoSketch(
     }
     lines.push('      float errPx = targetX - (FRAME_W * 0.5f);');
     lines.push('      if (fabsf(errPx) > (float)SERVO_DEADBAND_PX) {');
-    lines.push('        currentServoDeg = constrain(currentServoDeg - errPx * SERVO_STEP_GAIN * 0.25f, (float)SERVO_MIN_DEG, (float)SERVO_MAX_DEG);');
+    lines.push('        float deltaDeg = errPx * SERVO_STEP_GAIN * 0.25f;');
+    lines.push('        currentServoDeg = constrain(currentServoDeg + (SERVO_INVERT ? deltaDeg : -deltaDeg), (float)SERVO_MIN_DEG, (float)SERVO_MAX_DEG);');
     lines.push('        writeServoAngle(currentServoDeg);');
     lines.push('      }');
     lines.push('    }');
@@ -1574,12 +2301,22 @@ export function generateArduinoSketch(
 
   if (gpioNode) {
     const activeHigh = Boolean(gpioNode.data.params.activeHigh ?? true);
+    const gpioHoldMs = safeInt(gpioNode.data.params.holdMs ?? 0, 0, 0, 600000);
     lines.push(`    // @node ${gpioNode.id}`);
-    lines.push(
-      `    digitalWrite(TRIGGER_PIN, gpioMatch ? ${activeHigh ? 'HIGH' : 'LOW'} : ${
-        activeHigh ? 'LOW' : 'HIGH'
-      });`,
-    );
+    if (gpioHoldMs > 0) {
+      lines.push('    if (gpioMatch) triggerHoldUntilMs = millis() + TRIGGER_HOLD_MS;');
+      lines.push(
+        `    digitalWrite(TRIGGER_PIN, (millis() < triggerHoldUntilMs) ? ${activeHigh ? 'HIGH' : 'LOW'} : ${
+          activeHigh ? 'LOW' : 'HIGH'
+        });`,
+      );
+    } else {
+      lines.push(
+        `    digitalWrite(TRIGGER_PIN, gpioMatch ? ${activeHigh ? 'HIGH' : 'LOW'} : ${
+          activeHigh ? 'LOW' : 'HIGH'
+        });`,
+      );
+    }
   }
 
   if (alertNode) {
@@ -1591,17 +2328,21 @@ export function generateArduinoSketch(
     lines.push(`    if (${alertCond}) {`);
     if (servoNode) {
       // Avoid tone() LEDC timer collision with 50Hz servo LEDC timer when both are active
-      lines.push('      digitalWrite(ALERT_PIN, HIGH);');
-      lines.push('      alertOffAtMs = millis() + 120;');
+      lines.push('      digitalWrite(ALERT_PIN, ALERT_ACTIVE_HIGH ? HIGH : LOW);');
+      lines.push('      alertOffAtMs = millis() + ALERT_DURATION_MS;');
       lines.push('    } else if (alertOffAtMs > 0 && alertOffAtMs <= millis()) {');
-      lines.push('      digitalWrite(ALERT_PIN, LOW);');
+      lines.push('      digitalWrite(ALERT_PIN, ALERT_ACTIVE_HIGH ? LOW : HIGH);');
       lines.push('      alertOffAtMs = 0;');
       lines.push('    }');
     } else {
-      lines.push('      if (ALERT_USE_TONE) tone(ALERT_PIN, ALERT_FREQ_HZ, 120);');
-      lines.push('      else digitalWrite(ALERT_PIN, HIGH);');
-      lines.push('    } else if (!ALERT_USE_TONE) {');
-      lines.push('      digitalWrite(ALERT_PIN, LOW);');
+      lines.push('      if (ALERT_USE_TONE) tone(ALERT_PIN, ALERT_FREQ_HZ, ALERT_DURATION_MS);');
+      lines.push('      else {');
+      lines.push('        digitalWrite(ALERT_PIN, ALERT_ACTIVE_HIGH ? HIGH : LOW);');
+      lines.push('        alertOffAtMs = millis() + ALERT_DURATION_MS;');
+      lines.push('      }');
+      lines.push('    } else if (!ALERT_USE_TONE && alertOffAtMs > 0 && alertOffAtMs <= millis()) {');
+      lines.push('      digitalWrite(ALERT_PIN, ALERT_ACTIVE_HIGH ? LOW : HIGH);');
+      lines.push('      alertOffAtMs = 0;');
       lines.push('    }');
     }
   }
@@ -1616,19 +2357,21 @@ export function generateArduinoSketch(
       lines.push(
         `        int topCls = AI.classes().size() > 0 ? (int)AI.classes()[0].target : -1; int topScr = AI.classes().size() > 0 ? (int)AI.classes()[0].score : 0;`,
       );
+      lines.push('        String topLbl = csvEscape(topCls >= 0 ? classLabel(topCls) : String("none"));');
       lines.push(
-        `        f.printf("%lu,%u,%lu,%lu,%d,%d,%d,0,0\\n", millis(), (unsigned)AI.classes().size(), ${
+        `        f.printf("%lu,%u,%lu,%lu,%d,%s,%d,0,0\\n", millis(), (unsigned)AI.classes().size(), ${
           counterNode ? 'totalCountIn' : '0UL'
-        }, ${counterNode ? 'totalCountOut' : '0UL'}, ${roiNode ? '(roiTriggered ? 1 : 0)' : '0'}, topCls, topScr);`,
+        }, ${counterNode ? 'totalCountOut' : '0UL'}, ${roiNode ? '(roiTriggered ? 1 : 0)' : '0'}, topLbl.c_str(), topScr);`,
       );
     } else {
       lines.push(
         `        int tCls = dets.empty() ? -1 : dets[0].target; int tScr = dets.empty() ? 0 : dets[0].score; int tX = dets.empty() ? 0 : dets[0].x; int tY = dets.empty() ? 0 : dets[0].y;`,
       );
+      lines.push('        String tLbl = csvEscape(tCls >= 0 ? classLabel(tCls) : String("none"));');
       lines.push(
-        `        f.printf("%lu,%u,%lu,%lu,%d,%d,%d,%d,%d\\n", millis(), (unsigned)dets.size(), ${
+        `        f.printf("%lu,%u,%lu,%lu,%d,%s,%d,%d,%d\\n", millis(), (unsigned)dets.size(), ${
           counterNode ? 'totalCountIn' : '0UL'
-        }, ${counterNode ? 'totalCountOut' : '0UL'}, ${roiNode ? '(roiTriggered ? 1 : 0)' : '0'}, tCls, tScr, tX, tY);`,
+        }, ${counterNode ? 'totalCountOut' : '0UL'}, ${roiNode ? '(roiTriggered ? 1 : 0)' : '0'}, tLbl.c_str(), tScr, tX, tY);`,
       );
     }
     lines.push('        f.close();');
@@ -1699,7 +2442,12 @@ export function generateArduinoSketch(
   if (serialNode) {
     const includePerf = Boolean(serialNode.data.params.includePerf ?? true);
     lines.push(`    // @node ${serialNode.id}`);
-    lines.push('    {');
+    if (serialIntervalMs > 0) {
+      lines.push('    if (millis() - lastSerialLogMs >= SERIAL_LOG_INTERVAL_MS) {');
+      lines.push('      lastSerialLogMs = millis();');
+    } else {
+      lines.push('    {');
+    }
     lines.push('      String outJson = "{";');
     if (includePerf) {
       lines.push('      outJson += "\\"prepocess_ms\\":" + String(AI.perf().prepocess) + ",\\"infer_ms\\":" + String(AI.perf().inference) + ",\\"postprocess_ms\\":" + String(AI.perf().postprocess) + ",";');
@@ -1723,9 +2471,22 @@ export function generateArduinoSketch(
 
   if (webhookNode) {
     const hookMinScore = safeInt(webhookNode.data.params.minScore ?? confMin, confMin, 0, 100);
+    const hookMethod = String(webhookNode.data.params.method ?? 'POST').toUpperCase() === 'PUT' ? 'PUT' : 'POST';
+    const hookTriggerOn = String(webhookNode.data.params.triggerOn ?? 'auto');
     lines.push(`    // @node ${webhookNode.id}`);
     lines.push('    bool hookCondition = false;');
-    if (counterNode && !roiNode) {
+    if (hookTriggerOn === 'crossing' && counterNode) {
+      lines.push('    hookCondition = lineCrossEvent;');
+    } else if (hookTriggerOn === 'roi' && roiNode) {
+      lines.push('    hookCondition = roiTriggered;');
+    } else if (hookTriggerOn === 'detection') {
+      if (aiNode?.data.kind === 'image_classification') {
+        lines.push(`    for (int i = 0; i < (int)AI.classes().size(); i++) if ((int)AI.classes()[i].score >= ${hookMinScore}) hookCondition = true;`);
+      } else {
+        lines.push(`    for (const auto& d : dets) if (d.score >= ${hookMinScore}) hookCondition = true;`);
+      }
+      if (debounceNode) lines.push('    hookCondition = hookCondition && debouncedActive;');
+    } else if (counterNode && !roiNode) {
       lines.push('    hookCondition = lineCrossEvent;');
     } else if (aiNode?.data.kind === 'image_classification') {
       lines.push(`    for (int i = 0; i < (int)AI.classes().size(); i++) if ((int)AI.classes()[i].score >= ${hookMinScore}) hookCondition = true;`);
@@ -1738,9 +2499,10 @@ export function generateArduinoSketch(
     lines.push('    if (hookCondition && WiFi.status() == WL_CONNECTED && (millis() - lastWebhookMs >= WEBHOOK_COOLDOWN_MS)) {');
     lines.push('      lastWebhookMs = millis();');
     lines.push('      HTTPClient http;');
-    lines.push('      http.setTimeout(1500);');
+    lines.push('      http.setTimeout(WEBHOOK_TIMEOUT_MS);');
     lines.push('      http.begin(WEBHOOK_URL);');
     lines.push('      http.addHeader("Content-Type", "application/json");');
+    lines.push('      if (WEBHOOK_AUTH_HEADER[0] != \'\\0\') http.addHeader("Authorization", WEBHOOK_AUTH_HEADER);');
     lines.push(
       `      String hookBody = "{\\"infer_ms\\":" + String(AI.perf().inference)${
         counterNode ? ' + ",\\"count_in\\":" + String(totalCountIn) + ",\\"count_out\\":" + String(totalCountOut)' : ''
@@ -1748,7 +2510,7 @@ export function generateArduinoSketch(
         aiNode?.data.kind === 'image_classification' ? ' + ",\\"classes\\":" + classesJson' : ''
       } + ",\\"detections\\":" + boxesJson + "}";`,
     );
-    lines.push('      http.POST(hookBody);');
+    lines.push(`      http.${hookMethod}(hookBody);`);
     lines.push('      http.end();');
     lines.push('    }');
   }

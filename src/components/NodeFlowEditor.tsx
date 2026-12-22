@@ -46,13 +46,21 @@ import {
   BellRing,
   HardDrive,
   Radio,
+  Undo2,
+  Redo2,
 } from 'lucide-react';
 import {
   NODE_CATALOG,
+  canConnectNodes,
   createNodeDataFromKind,
+  getNodeRuntimeTarget,
+  inferEdgeContract,
+  nodeAcceptsIncoming,
+  nodeAllowsOutgoing,
   validateExecutionGraph,
 } from '../codegen/arduinoGenerator';
 import type {
+  EdgeSignalType,
   SerializedGraph,
   StudioNodeCategory,
   StudioNodeData,
@@ -107,11 +115,53 @@ function getNodeIcon(kind: StudioNodeKind) {
   }
 }
 
-const StudioNodeCard: React.FC<NodeProps<Node<StudioNodeData>>> = ({
+const HIDDEN_NODE_CARD_KEYS = new Set([
+  'fps',
+  'pixelFormat',
+  'targetClass',
+  'iouNms',
+  'inputSize',
+  'modelJobId',
+  'modelSizeBytes',
+  'password',
+  'apPassword',
+  'staPassword',
+  'authHeader',
+  'ssid',
+]);
+
+const EDGE_SIGNAL_COLORS: Record<EdgeSignalType, string> = {
+  csi_frame: '#0284C7',
+  sscma_stream: '#0F766E',
+  detections: '#0078D4',
+  tracks: '#8764B8',
+  trigger: '#D97706',
+  network: '#107C10',
+  data: '#605E5C',
+};
+
+const StudioNodeCard: React.FC<NodeProps<Node<StudioNodeData & { hasIncomingEdge?: boolean; hasOutgoingEdge?: boolean }>>> = ({
   data,
   selected,
 }) => {
-  const entries = Object.entries(data.params || {}).slice(0, 4);
+  const target = getNodeRuntimeTarget(data.kind);
+  const badgeStyle =
+    target.scope === 'grove-ref'
+      ? 'bg-[#FFF4CE] text-[#7A5100] border-[#F3D878]'
+      : target.scope === 'transport'
+        ? 'bg-[#E6F7F5] text-[#0B5D56] border-[#9CE0D8]'
+        : 'bg-[#EFF6FC] text-[#005A9E] border-[#B8D8F3]';
+  const showTargetHandle = nodeAcceptsIncoming(data.kind) || Boolean(data.hasIncomingEdge);
+  const showSourceHandle = nodeAllowsOutgoing(data.kind) || Boolean(data.hasOutgoingEdge);
+
+  const entries = Object.entries(data.params || {})
+    .filter(([key, val]) => {
+      if (HIDDEN_NODE_CARD_KEYS.has(key)) return false;
+      if (key === 'modelFile' && !String(val).trim()) return false;
+      if (key === 'staSsid' && !String(val).trim()) return false;
+      return true;
+    })
+    .slice(0, 4);
 
   return (
     <div
@@ -121,16 +171,26 @@ const StudioNodeCard: React.FC<NodeProps<Node<StudioNodeData>>> = ({
           : 'border-[#D2D0CE] shadow-xs hover:border-[#0078D4]/60'
       }`}
     >
-      <Handle
-        type="target"
-        position={Position.Left}
-        className="!w-2.5 !h-2.5 !bg-[#0078D4] !border-2 !border-white"
-      />
-      <div className="flex items-center gap-2 px-2.5 py-2 border-b border-[#EDEBE9] bg-[#FAF9F8] rounded-t-md">
-        {getNodeIcon(data.kind)}
-        <span className="text-[12px] font-semibold text-[#201F1E] truncate">
-          {data.title}
-        </span>
+      {showTargetHandle && (
+        <Handle
+          type="target"
+          position={Position.Left}
+          title="Input port"
+          className="!w-2.5 !h-2.5 !bg-[#0078D4] !border-2 !border-white"
+        />
+      )}
+      <div className="px-2.5 py-2 border-b border-[#EDEBE9] bg-[#FAF9F8] rounded-t-md space-y-1">
+        <div className="flex items-center gap-2">
+          {getNodeIcon(data.kind)}
+          <span className="text-[12px] font-semibold text-[#201F1E] truncate">
+            {data.title}
+          </span>
+        </div>
+        <div className="flex items-center">
+          <span className={`px-1.5 py-0.5 rounded border text-[9px] font-semibold tracking-tight ${badgeStyle}`}>
+            {target.label}
+          </span>
+        </div>
       </div>
 
       {data.showPreview && data.kind === 'camera_ov5647' && (
@@ -147,7 +207,7 @@ const StudioNodeCard: React.FC<NodeProps<Node<StudioNodeData>>> = ({
               <Camera className="w-4 h-4 text-[#0078D4] mb-1" />
               <span>OV5647 CSI-2 Feed</span>
               <span className="font-mono-tabular text-[9px]">
-                {String(data.params.resolution || '240x240')} @ {String(data.params.fps || 30)}fps
+                Scale: {String(data.params.resolution || '240x240')}
               </span>
             </div>
           )}
@@ -157,19 +217,30 @@ const StudioNodeCard: React.FC<NodeProps<Node<StudioNodeData>>> = ({
       <div className="px-2.5 py-2 space-y-1 text-[11px]">
         {entries.map(([key, val]) => (
           <div key={key} className="flex items-center justify-between gap-2">
-            <span className="text-[#605E5C] truncate">{key}:</span>
+            <span className="text-[#605E5C] truncate">
+              {key === 'modelSource' ? 'model:' : `${key}:`}
+            </span>
             <span className="font-mono-tabular text-[#201F1E] font-medium truncate max-w-[120px]">
-              {String(val)}
+              {key === 'modelSource'
+                ? val === 'device'
+                  ? 'On Device'
+                  : val === 'trained'
+                    ? 'Train ML'
+                    : 'Local .tflite'
+                : String(val)}
             </span>
           </div>
         ))}
       </div>
 
-      <Handle
-        type="source"
-        position={Position.Right}
-        className="!w-2.5 !h-2.5 !bg-[#0078D4] !border-2 !border-white"
-      />
+      {showSourceHandle && (
+        <Handle
+          type="source"
+          position={Position.Right}
+          title="Output port"
+          className="!w-2.5 !h-2.5 !bg-[#0078D4] !border-2 !border-white"
+        />
+      )}
     </div>
   );
 };
@@ -178,54 +249,105 @@ const nodeTypes = {
   studioNode: StudioNodeCard,
 };
 
-const AutoFitHandler: React.FC<{ signature: string }> = ({ signature }) => {
+const AutoFitHandler: React.FC<{ nodeIdsKey: string; showLibrary: boolean }> = ({
+  nodeIdsKey,
+  showLibrary,
+}) => {
   const { fitView } = useReactFlow();
+  const prevRef = React.useRef<{ ids: Set<string>; showLibrary: boolean } | null>(null);
   useEffect(() => {
-    const id = window.setTimeout(() => {
-      void fitView({ padding: 0.16, duration: 150 });
-    }, 60);
-    return () => window.clearTimeout(id);
-  }, [signature, fitView]);
+    const nextIds = new Set(nodeIdsKey ? nodeIdsKey.split(',') : []);
+    const prev = prevRef.current;
+    prevRef.current = { ids: nextIds, showLibrary };
+
+    if (!prev) {
+      const id = window.setTimeout(() => {
+        void fitView({ padding: 0.16, duration: 150 });
+      }, 60);
+      return () => window.clearTimeout(id);
+    }
+    const layoutChanged = prev.showLibrary !== showLibrary;
+    // Only auto-fit on preset/project swaps where most nodes change, not on single add/delete/undo
+    let overlap = 0;
+    for (const nid of nextIds) {
+      if (prev.ids.has(nid)) overlap++;
+    }
+    const isMajorSwap =
+      nextIds.size > 0 &&
+      prev.ids.size > 0 &&
+      overlap / Math.max(nextIds.size, prev.ids.size) < 0.5;
+
+    if (layoutChanged || isMajorSwap) {
+      const id = window.setTimeout(() => {
+        void fitView({ padding: 0.16, duration: 150 });
+      }, 60);
+      return () => window.clearTimeout(id);
+    }
+  }, [nodeIdsKey, showLibrary, fitView]);
   return null;
 };
 
 interface NodeFlowEditorProps {
   graph: SerializedGraph;
   selectedNodeId: string | null;
+  selectedEdgeId: string | null;
   showLibrary: boolean;
   livePreviewFrameUrl?: string | null;
-  onChangeGraph: (next: SerializedGraph) => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  undoLabel?: string;
+  redoLabel?: string;
+  onChangeGraph: (next: SerializedGraph, label?: string) => void;
   onSelectNode: (nodeId: string | null) => void;
+  onSelectEdge: (edgeId: string | null) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onSaveGraph: () => void;
 }
 
 const CATEGORY_LABELS: Record<StudioNodeCategory, string> = {
-  sources: 'Sources',
-  'ai-ml': 'AI & Edge ML',
-  transport: 'Transport & Protocols',
-  'vision-logic': 'Tracking, Counting & Logic',
-  outputs: 'XIAO ESP32S3 & Web',
+  sources: 'Sources (Grove V2 · Ref)',
+  'ai-ml': 'AI Output Readers (Grove V2 · Ref)',
+  transport: 'Transport (ESP32 ↔ Grove)',
+  'vision-logic': 'Logic & Counting (XIAO ESP32S3)',
+  outputs: 'Outputs & Web (XIAO ESP32S3)',
 };
 
 export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
   graph,
   selectedNodeId,
+  selectedEdgeId,
   showLibrary,
   livePreviewFrameUrl,
+  canUndo = false,
+  canRedo = false,
+  undoLabel,
+  redoLabel,
   onChangeGraph,
   onSelectNode,
+  onSelectEdge,
+  onUndo,
+  onRedo,
   onSaveGraph,
 }) => {
   const [search, setSearch] = useState('');
   const [nodePreviews, setNodePreviews] = useState(true);
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
+  const [connectError, setConnectError] = useState<string | null>(null);
   const [measuredById, setMeasuredById] = useState<
     Record<string, { width?: number; height?: number }>
   >({});
 
-  const validation = useMemo(() => validateExecutionGraph(graph), [graph]);
+  useEffect(() => {
+    if (!connectError) return;
+    const t = window.setTimeout(() => setConnectError(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [connectError]);
 
-  const rfNodes: Array<Node<StudioNodeData>> = useMemo(
+  const validation = useMemo(() => validateExecutionGraph(graph), [graph]);
+  const nodesById = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph.nodes]);
+
+  const rfNodes: Array<Node<StudioNodeData & { hasIncomingEdge?: boolean; hasOutgoingEdge?: boolean }>> = useMemo(
     () =>
       graph.nodes.map((n) => ({
         id: n.id,
@@ -237,28 +359,68 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
           : {}),
         data: {
           ...n.data,
+          hasIncomingEdge: graph.edges.some((e) => e.target === n.id),
+          hasOutgoingEdge: graph.edges.some((e) => e.source === n.id),
           showPreview: nodePreviews && n.data.kind === 'camera_ov5647',
           previewImageUrl: livePreviewFrameUrl || n.data.previewImageUrl,
         },
       })),
-    [graph.nodes, selectedNodeId, nodePreviews, livePreviewFrameUrl, measuredById],
+    [graph.nodes, graph.edges, selectedNodeId, nodePreviews, livePreviewFrameUrl, measuredById],
   );
 
   const rfEdges: Edge[] = useMemo(
     () =>
-      graph.edges.map((e) => ({
-        id: e.id,
-        source: e.source,
-        target: e.target,
-        sourceHandle: e.sourceHandle ?? undefined,
-        targetHandle: e.targetHandle ?? undefined,
-        animated: true,
-        style: { stroke: '#0078D4', strokeWidth: 1.8 },
-      })),
-    [graph.edges],
+      graph.edges.map((e) => {
+        const src = nodesById.get(e.source);
+        const dst = nodesById.get(e.target);
+        const inferred = src && dst ? inferEdgeContract(src.data.kind, dst.data.kind) : { signalType: 'data' as EdgeSignalType, label: 'Signal' };
+        const signalType = e.signalType ?? inferred.signalType;
+        const isDisabled = e.enabled === false;
+        const isSelected = e.id === selectedEdgeId;
+        const baseColor = isDisabled ? '#A19F9D' : EDGE_SIGNAL_COLORS[signalType] || '#0078D4';
+        const displayLabel = e.label?.trim()
+          ? isDisabled
+            ? `${e.label} (off)`
+            : e.label
+          : isDisabled
+            ? `${inferred.label} (off)`
+            : isSelected
+              ? inferred.label
+              : undefined;
+        return {
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          sourceHandle: e.sourceHandle ?? undefined,
+          targetHandle: e.targetHandle ?? undefined,
+          selected: isSelected,
+          animated: !isDisabled,
+          interactionWidth: 22,
+          label: displayLabel,
+          labelStyle: {
+            fontSize: 10,
+            fontWeight: 600,
+            fill: isDisabled ? '#605E5C' : isSelected ? '#005A9E' : '#323130',
+          },
+          labelBgStyle: {
+            fill: isSelected ? '#EFF6FC' : '#FFFFFF',
+            fillOpacity: 0.94,
+            stroke: isSelected ? '#0078D4' : '#E1DFDD',
+            strokeWidth: 1,
+          },
+          labelBgPadding: [4, 2] as [number, number],
+          labelBgBorderRadius: 3,
+          style: {
+            stroke: isSelected ? '#005A9E' : baseColor,
+            strokeWidth: isSelected ? 3.2 : 1.9,
+            strokeDasharray: isDisabled ? '5 4' : undefined,
+          },
+        };
+      }),
+    [graph.edges, nodesById, selectedEdgeId],
   );
 
-  const handleNodesChange: OnNodesChange<Node<StudioNodeData>> = (changes) => {
+  const handleNodesChange: OnNodesChange<Node<StudioNodeData & { hasIncomingEdge?: boolean; hasOutgoingEdge?: boolean }>> = (changes) => {
     const applied = changes.applyTo(rfNodes);
 
     let measuredChanged = false;
@@ -283,8 +445,14 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
       setMeasuredById((prev) => ({ ...prev, ...measuredUpdates }));
     }
 
-    const nextNodes = applied.map((n: Node<StudioNodeData>) => {
-      const { showPreview: _sp, previewImageUrl: _piu, ...cleanData } = n.data;
+    const nextNodes = applied.map((n) => {
+      const {
+        showPreview: _sp,
+        previewImageUrl: _piu,
+        hasIncomingEdge: _hi,
+        hasOutgoingEdge: _ho,
+        ...cleanData
+      } = n.data;
       return {
         id: n.id,
         type: n.type || 'studioNode',
@@ -311,19 +479,33 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
       const cleanEdges = graph.edges.filter(
         (e) => validIds.has(e.source) && validIds.has(e.target),
       );
-      onChangeGraph({ ...graph, nodes: nextNodes, edges: cleanEdges });
+      const label = nextNodes.length < graph.nodes.length ? 'Delete Block' : 'Move Block';
+      onChangeGraph({ ...graph, nodes: nextNodes, edges: cleanEdges }, label);
     }
   };
 
   const handleEdgesChange: OnEdgesChange<Edge> = (changes) => {
     const applied = changes.applyTo(rfEdges);
-    const nextEdges = applied.map((e: Edge) => ({
-      id: e.id,
-      source: e.source,
-      target: e.target,
-      sourceHandle: e.sourceHandle ?? null,
-      targetHandle: e.targetHandle ?? null,
-    }));
+    const metaById = new Map(graph.edges.map((e) => [e.id, e]));
+    const nextEdges = applied.map((e: Edge) => {
+      const prev = metaById.get(e.id);
+      return {
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        sourceHandle: e.sourceHandle ?? null,
+        targetHandle: e.targetHandle ?? null,
+        ...(prev?.label !== undefined ? { label: prev.label } : {}),
+        ...(prev?.signalType !== undefined ? { signalType: prev.signalType } : {}),
+        ...(prev?.enabled !== undefined ? { enabled: prev.enabled } : {}),
+        ...(prev?.notes !== undefined ? { notes: prev.notes } : {}),
+      };
+    });
+
+    if (selectedEdgeId && !nextEdges.some((e) => e.id === selectedEdgeId)) {
+      onSelectEdge(null);
+    }
+
     const edgesChanged =
       nextEdges.length !== graph.edges.length ||
       nextEdges.some(
@@ -333,56 +515,101 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
           e.target !== graph.edges[idx]?.target,
       );
     if (edgesChanged) {
-      onChangeGraph({ ...graph, edges: nextEdges });
+      const label = nextEdges.length < graph.edges.length ? 'Delete Wire' : 'Update Wire';
+      onChangeGraph({ ...graph, edges: nextEdges }, label);
     }
   };
 
   const handleConnect = (conn: Connection) => {
-    if (!conn.source || !conn.target || conn.source === conn.target) return;
-    const duplicate = rfEdges.some(
-      (e) =>
-        e.source === conn.source &&
-        e.target === conn.target &&
-        (e.sourceHandle ?? null) === (conn.sourceHandle ?? null) &&
-        (e.targetHandle ?? null) === (conn.targetHandle ?? null),
+    if (!conn.source || !conn.target) return;
+    const check = canConnectNodes(
+      graph,
+      conn.source,
+      conn.target,
+      conn.sourceHandle,
+      conn.targetHandle,
     );
-    if (duplicate) return;
+    if (!check.ok) {
+      setConnectError(check.reason || 'Invalid connection.');
+      return;
+    }
 
-    const updated = addEdge(conn, rfEdges).map((e) => ({
-      id: e.id,
-      source: e.source,
-      target: e.target,
-      sourceHandle: e.sourceHandle ?? null,
-      targetHandle: e.targetHandle ?? null,
-    }));
-    onChangeGraph({ ...graph, edges: updated });
+    const src = nodesById.get(conn.source);
+    const dst = nodesById.get(conn.target);
+    const contract =
+      src && dst
+        ? inferEdgeContract(src.data.kind, dst.data.kind)
+        : { signalType: 'data' as EdgeSignalType, label: 'Signal' };
+
+    const metaById = new Map(graph.edges.map((e) => [e.id, e]));
+    const updated = addEdge(conn, rfEdges).map((e) => {
+      const prev = metaById.get(e.id);
+      if (prev) return prev;
+      return {
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        sourceHandle: e.sourceHandle ?? null,
+        targetHandle: e.targetHandle ?? null,
+        signalType: contract.signalType,
+        label: contract.label,
+        enabled: true,
+      };
+    });
+    const added = updated.find((e) => !metaById.has(e.id));
+    onChangeGraph({ ...graph, edges: updated }, `Connect ${contract.label}`);
+    if (added) {
+      onSelectNode(null);
+      onSelectEdge(added.id);
+    }
   };
 
   const handleAddNode = (kind: StudioNodeKind) => {
     const id = `node_${kind}_${Date.now().toString(36).slice(-4)}`;
     const offset = (graph.nodes.length % 5) * 35;
+    const data = createNodeDataFromKind(kind);
     const newNode = {
       id,
       type: 'studioNode',
       position: { x: 180 + offset, y: 120 + offset },
-      data: createNodeDataFromKind(kind),
+      data,
     };
-    onChangeGraph({
-      ...graph,
-      nodes: [...graph.nodes, newNode],
-    });
+    onChangeGraph(
+      {
+        ...graph,
+        nodes: [...graph.nodes, newNode],
+      },
+      `Add ${data.title}`,
+    );
+    onSelectEdge(null);
     onSelectNode(id);
   };
 
   const handleDeleteSelected = () => {
-    if (!selectedNodeId) return;
-    onChangeGraph({
-      nodes: graph.nodes.filter((n) => n.id !== selectedNodeId),
-      edges: graph.edges.filter(
-        (e) => e.source !== selectedNodeId && e.target !== selectedNodeId,
-      ),
-    });
-    onSelectNode(null);
+    if (selectedNodeId) {
+      const nodeTitle = nodesById.get(selectedNodeId)?.data.title || 'Block';
+      onChangeGraph(
+        {
+          nodes: graph.nodes.filter((n) => n.id !== selectedNodeId),
+          edges: graph.edges.filter(
+            (e) => e.source !== selectedNodeId && e.target !== selectedNodeId,
+          ),
+        },
+        `Delete ${nodeTitle}`,
+      );
+      onSelectNode(null);
+      return;
+    }
+    if (selectedEdgeId) {
+      onChangeGraph(
+        {
+          ...graph,
+          edges: graph.edges.filter((e) => e.id !== selectedEdgeId),
+        },
+        'Delete Wire',
+      );
+      onSelectEdge(null);
+    }
   };
 
   const filteredCatalog = useMemo(() => {
@@ -472,34 +699,63 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
       <div className="relative flex-1 min-w-0 min-h-0 h-full bg-white overflow-hidden">
         {/* Top Overlay Bar inside Canvas */}
         <div className="absolute top-2.5 left-3 right-3 z-10 flex items-center justify-between gap-2 pointer-events-none">
-          <div
-            className={`pointer-events-auto flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-medium shadow-xs ${
-              validation.valid
-                ? 'bg-[#EFF6FC] border-[#C7E0F4] text-[#005A9E]'
-                : 'bg-[#FFF4CE] border-[#F7E08A] text-[#7A5300]'
-            }`}
-          >
-            {validation.valid ? (
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#0078D4]" />
-            ) : (
-              <AlertTriangle className="w-3.5 h-3.5 text-[#D97706]" />
-            )}
-            <span className="whitespace-nowrap">
-              {validation.valid
-                ? `Execution Graph Valid (${validation.linkCount} links)`
-                : validation.problems[0]}
-            </span>
+          <div className="pointer-events-auto flex items-center gap-2 min-w-0">
+            <div
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-medium shadow-xs min-w-0 ${
+                connectError
+                  ? 'bg-[#FDE7E9] border-[#F1707B] text-[#A4262C]'
+                  : validation.valid
+                    ? 'bg-[#EFF6FC] border-[#C7E0F4] text-[#005A9E]'
+                    : 'bg-[#FFF4CE] border-[#F7E08A] text-[#7A5300]'
+              }`}
+            >
+              {connectError || !validation.valid ? (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#D97706]" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-[#0078D4]" />
+              )}
+              <span className="truncate">
+                {connectError
+                  ? connectError
+                  : validation.valid
+                    ? `Execution Graph Valid (${validation.linkCount} links)`
+                    : validation.problems[0]}
+              </span>
+            </div>
           </div>
 
-          <div className="pointer-events-auto flex items-center gap-1.5">
-            {selectedNodeId && (
+          <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+            {onUndo && (
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={onUndo}
+                title={undoLabel ? `Undo: ${undoLabel} (Ctrl+Z)` : 'Undo (Ctrl+Z)'}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-white border border-[#D2D0CE] hover:border-[#0078D4] hover:text-[#0078D4] text-[11px] font-medium text-[#323130] shadow-xs disabled:opacity-40 whitespace-nowrap"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {onRedo && (
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={onRedo}
+                title={redoLabel ? `Redo: ${redoLabel} (Ctrl+Y)` : 'Redo (Ctrl+Y)'}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-white border border-[#D2D0CE] hover:border-[#0078D4] hover:text-[#0078D4] text-[11px] font-medium text-[#323130] shadow-xs disabled:opacity-40 whitespace-nowrap"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {(selectedNodeId || selectedEdgeId) && (
               <button
                 type="button"
                 onClick={handleDeleteSelected}
+                title="Delete selected item (Del / Backspace)"
                 className="flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-[#D2D0CE] hover:border-[#A4262C] hover:text-[#A4262C] text-[11px] font-medium text-[#323130] shadow-xs whitespace-nowrap"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>Delete Node</span>
+                <span>{selectedNodeId ? 'Delete Block' : 'Delete Wire'}</span>
               </button>
             )}
             <button
@@ -533,8 +789,28 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
             onNodesChange={handleNodesChange}
             onEdgesChange={handleEdgesChange}
             onConnect={handleConnect}
-            onNodeClick={(_e, node) => onSelectNode(node.id)}
-            onPaneClick={() => onSelectNode(null)}
+            isValidConnection={(conn) =>
+              canConnectNodes(
+                graph,
+                conn.source || '',
+                conn.target || '',
+                conn.sourceHandle,
+                conn.targetHandle,
+              ).ok
+            }
+            onNodeClick={(_e, node) => {
+              onSelectEdge(null);
+              onSelectNode(node.id);
+            }}
+            onEdgeClick={(_e, edge) => {
+              onSelectNode(null);
+              onSelectEdge(edge.id);
+            }}
+            onPaneClick={() => {
+              onSelectNode(null);
+              onSelectEdge(null);
+            }}
+            deleteKeyCode={null}
             fitView
             fitViewOptions={{ padding: 0.16 }}
             proOptions={{ hideAttribution: true }}
@@ -542,7 +818,8 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
             className="bg-white"
           >
             <AutoFitHandler
-              signature={`${graph.nodes.map((n) => n.id).join(',')}|${showLibrary}`}
+              nodeIdsKey={graph.nodes.map((n) => n.id).join(',')}
+              showLibrary={showLibrary}
             />
             <Background
               id="grove-canvas-grid"

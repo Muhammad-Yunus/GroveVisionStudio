@@ -13,6 +13,8 @@ import {
   Zap,
   ChevronLeft,
   ChevronRight,
+  Loader2,
+  FolderArchive,
 } from 'lucide-react';
 import type {
   DatasetRecord,
@@ -22,11 +24,15 @@ import type {
   TrainingJobRecord,
   YoloBox,
 } from '../types/studio';
+import { DEFAULT_WE2_MODEL_ADDRESS, formatHexAddress } from '../hardware/xmodemFlasher';
+import { parseDatasetArchive } from '../utils/datasetImport';
 
 interface TrainMlWorkspaceProps {
   projectId: string;
   dataset: DatasetRecord;
   activeJob: TrainingJobRecord | null;
+  trainingJobs?: TrainingJobRecord[];
+  isSubmittingTraining?: boolean;
   capabilities: EnvironmentCapabilities | null;
   groveConnected: boolean;
   latestFrameBase64: string | null;
@@ -34,12 +40,25 @@ interface TrainMlWorkspaceProps {
   onUpdateDataset: (next: DatasetRecord) => void;
   onRefreshDataset: () => Promise<void>;
   onGrabUsbFrame: (classIdx: number) => Promise<void>;
+  onSelectJob?: (job: TrainingJobRecord) => void;
   onStartTraining: (
     arch: TrainingJobRecord['modelArch'],
     hyperparams: TrainingHyperparams,
   ) => Promise<void>;
-  onFlashVelaModel: (opts: { modelKey?: string; localFile?: File }) => Promise<void>;
+  onFlashVelaModel: (opts: {
+    modelKey?: string;
+    localFile?: File;
+    flashAddress?: number;
+    modelName?: string;
+    classNames?: string[];
+  }) => Promise<void>;
 }
+
+const WE2_FLASH_SLOTS = [
+  { value: 0x400000, label: '0x400000 (SSCMA Default / Grove V2)' },
+  { value: 0x200000, label: '0x200000 (Alternate Slot 1)' },
+  { value: 0xb7b000, label: '0xB7B000 (WE2 YOLO Example)' },
+];
 
 const CLASS_COLORS = ['#0078D4', '#008272', '#D97706', '#8764B8', '#A4262C'];
 
@@ -79,6 +98,8 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
   projectId,
   dataset,
   activeJob,
+  trainingJobs = [],
+  isSubmittingTraining = false,
   capabilities,
   groveConnected,
   latestFrameBase64,
@@ -86,9 +107,20 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
   onUpdateDataset,
   onRefreshDataset,
   onGrabUsbFrame,
+  onSelectJob,
   onStartTraining,
   onFlashVelaModel,
 }) => {
+  const isTrainingActive =
+    isSubmittingTraining ||
+    activeJob?.status === 'queued' ||
+    activeJob?.status === 'running' ||
+    activeJob?.status === 'compiling_vela';
+  const activeTrainingLabel = isSubmittingTraining
+    ? 'Starting...'
+    : activeJob?.status === 'compiling_vela'
+      ? 'Compiling Vela...'
+      : 'Running...';
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [newClassName, setNewClassName] = useState('');
   const [modelArch, setModelArch] = useState<TrainingJobRecord['modelArch']>('swift_yolo_tiny');
@@ -113,8 +145,34 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
   const [drawStart, setDrawStart] = useState<{ x: number; y: number } | null>(null);
   const [drawCurrent, setDrawCurrent] = useState<{ x: number; y: number } | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [deletingClassIdx, setDeletingClassIdx] = useState<number | null>(null);
+  const [isDownloadingDataset, setIsDownloadingDataset] = useState(false);
+  const [flashAddress, setFlashAddress] = useState<number>(DEFAULT_WE2_MODEL_ADDRESS);
+  const [uploadProgress, setUploadProgress] = useState<{
+    active: boolean;
+    phase: 'parsing' | 'uploading';
+    current: number;
+    total: number;
+    currentFile: string;
+    currentBoxes: number;
+    uploadedCount: number;
+    backgroundCount: number;
+    totalBoxes: number;
+    failedCount: number;
+    sourceLabel: string;
+  } | null>(null);
+  const [importSummary, setImportSummary] = useState<{
+    formatLabel: string;
+    uploadedCount: number;
+    backgroundCount: number;
+    totalBoxes: number;
+    failedCount: number;
+    addedClasses: string[];
+    warnings: string[];
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
   const tfliteInputRef = useRef<HTMLInputElement | null>(null);
   const annotCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastAutoJumpedJobIdRef = useRef<string | null>(null);
@@ -233,10 +291,76 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
     }
   };
 
+  const handleDeleteEmptyClass = async (classIndex: number) => {
+    if (deletingClassIdx !== null) return;
+    setApiError(null);
+    setDeletingClassIdx(classIndex);
+    try {
+      const resp = await fetch(
+        `/api/datasets/${encodeURIComponent(dataset.id)}/classes/${classIndex}`,
+        { method: 'DELETE' },
+      );
+      const payload = (await resp.json().catch(() => ({}))) as {
+        dataset?: DatasetRecord;
+        error?: string;
+      };
+      if (!resp.ok || !payload.dataset) {
+        setApiError(payload.error || `Failed to delete class (${resp.status})`);
+        return;
+      }
+      const updated = payload.dataset;
+      onUpdateDataset(updated);
+      setActiveAnnotClassIdx((prev) =>
+        prev > classIndex
+          ? prev - 1
+          : Math.min(prev, Math.max(0, updated.classNames.length - 1)),
+      );
+      if (annotatingSample) {
+        const freshSample = (updated.samples ?? []).find((s) => s.id === annotatingSample.id);
+        if (freshSample) {
+          setAnnotatingSample(freshSample);
+        }
+        setDraftBoxes((prev) =>
+          prev.map((b) => {
+            const nextId = b.classId > classIndex ? b.classId - 1 : b.classId;
+            return { ...b, classId: nextId, className: updated.classNames[nextId] ?? b.className };
+          }),
+        );
+      }
+    } catch (err) {
+      setApiError((err as Error).message || 'Network error while deleting class');
+    } finally {
+      setDeletingClassIdx(null);
+    }
+  };
+
   const handleUploadFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
+    const list = Array.from(files);
     setApiError(null);
-    for (const file of Array.from(files)) {
+    setImportSummary(null);
+    let uploadedCount = 0;
+    let failedCount = 0;
+
+    setUploadProgress({
+      active: true,
+      phase: 'uploading',
+      current: 0,
+      total: list.length,
+      currentFile: list[0].name,
+      currentBoxes: 0,
+      uploadedCount: 0,
+      backgroundCount: 0,
+      totalBoxes: 0,
+      failedCount: 0,
+      sourceLabel: 'Batch Image Upload',
+    });
+
+    for (let i = 0; i < list.length; i++) {
+      const file = list[i];
+      setUploadProgress((prev) =>
+        prev ? { ...prev, current: i + 1, currentFile: file.name, currentBoxes: 0 } : prev,
+      );
       try {
         const dims = await readImageDimensions(file);
         const fd = new FormData();
@@ -252,14 +376,192 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
           body: fd,
         });
         if (!resp.ok) {
+          failedCount++;
           const payload = await resp.json().catch(() => ({}));
           setApiError(payload.error || `Failed to upload ${file.name} (${resp.status})`);
+        } else {
+          uploadedCount++;
         }
       } catch (err) {
+        failedCount++;
         setApiError((err as Error).message || `Network error uploading ${file.name}`);
       }
+      setUploadProgress((prev) =>
+        prev
+          ? {
+              ...prev,
+              uploadedCount,
+              backgroundCount: uploadedCount,
+              failedCount,
+            }
+          : prev,
+      );
     }
+
     await onRefreshDataset();
+    setUploadProgress(null);
+    setImportSummary({
+      formatLabel: 'Raw Images',
+      uploadedCount,
+      backgroundCount: uploadedCount,
+      totalBoxes: 0,
+      failedCount,
+      addedClasses: [],
+      warnings: [],
+    });
+  };
+
+  const handleImportDatasetZip = async (zipFile: File | null) => {
+    if (!zipFile) return;
+    setApiError(null);
+    setImportSummary(null);
+    setUploadProgress({
+      active: true,
+      phase: 'parsing',
+      current: 0,
+      total: 0,
+      currentFile: zipFile.name,
+      currentBoxes: 0,
+      uploadedCount: 0,
+      backgroundCount: 0,
+      totalBoxes: 0,
+      failedCount: 0,
+      sourceLabel: 'Roboflow / Dataset ZIP Import',
+    });
+
+    try {
+      const parsed = await parseDatasetArchive(zipFile, dataset.classNames);
+
+      // Persist any newly discovered classes BEFORE uploading samples
+      if (parsed.classNamesToAdd.length > 0) {
+        const nextDataset = { ...dataset, classNames: parsed.finalClassNames };
+        const clsResp = await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId,
+            name: nextDataset.name,
+            classNames: nextDataset.classNames,
+          }),
+        });
+        if (!clsResp.ok) {
+          const payload = await clsResp.json().catch(() => ({}));
+          throw new Error(payload.error || `Failed to save imported classes (${clsResp.status})`);
+        }
+        onUpdateDataset(nextDataset);
+      }
+
+      const total = parsed.items.length;
+      let uploadedCount = 0;
+      let backgroundCount = 0;
+      let totalBoxes = 0;
+      let failedCount = 0;
+      const errors: string[] = [];
+
+      setUploadProgress({
+        active: true,
+        phase: 'uploading',
+        current: 0,
+        total,
+        currentFile: total > 0 ? parsed.items[0].fileName : '',
+        currentBoxes: 0,
+        uploadedCount: 0,
+        backgroundCount: 0,
+        totalBoxes: 0,
+        failedCount: 0,
+        sourceLabel:
+          parsed.format === 'coco'
+            ? 'COCO JSON ZIP Import'
+            : parsed.format === 'yolo'
+              ? 'YOLOv5 PyTorch ZIP Import'
+              : 'Images ZIP Import',
+      });
+
+      for (let i = 0; i < total; i++) {
+        const item = parsed.items[i];
+        setUploadProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                current: i + 1,
+                currentFile: item.fileName,
+                currentBoxes: item.annotations.length,
+              }
+            : prev,
+        );
+        try {
+          const blob = await item.zipEntry.async('blob');
+          const file = new File([blob], item.fileName, { type: item.mimeType });
+          const dims = await readImageDimensions(file);
+
+          const fd = new FormData();
+          fd.append('projectId', projectId);
+          fd.append('split', item.split);
+          fd.append('width', String(dims.width));
+          fd.append('height', String(dims.height));
+          fd.append('image', file);
+          fd.append('yoloAnnotations', JSON.stringify(item.annotations));
+
+          const resp = await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}/samples`, {
+            method: 'POST',
+            body: fd,
+          });
+          if (!resp.ok) {
+            failedCount++;
+            const payload = await resp.json().catch(() => ({}));
+            if (errors.length < 3) {
+              errors.push(`${item.fileName}: ${payload.error || resp.status}`);
+            }
+          } else {
+            uploadedCount++;
+            totalBoxes += item.annotations.length;
+            if (item.annotations.length === 0) backgroundCount++;
+          }
+        } catch (itemErr) {
+          failedCount++;
+          if (errors.length < 3) {
+            errors.push(`${item.fileName}: ${(itemErr as Error).message}`);
+          }
+        }
+
+        setUploadProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                uploadedCount,
+                backgroundCount,
+                totalBoxes,
+                failedCount,
+              }
+            : prev,
+        );
+      }
+
+      await onRefreshDataset();
+      setUploadProgress(null);
+
+      const allWarnings = [...parsed.warnings];
+      if (errors.length > 0) {
+        allWarnings.push(`Upload errors: ${errors.join(' | ')}`);
+      }
+      setImportSummary({
+        formatLabel:
+          parsed.format === 'coco'
+            ? 'COCO JSON'
+            : parsed.format === 'yolo'
+              ? 'YOLOv5 PyTorch (.txt)'
+              : 'Images only',
+        uploadedCount,
+        backgroundCount,
+        totalBoxes,
+        failedCount,
+        addedClasses: parsed.classNamesToAdd,
+        warnings: allWarnings,
+      });
+    } catch (err) {
+      setUploadProgress(null);
+      setApiError((err as Error).message || 'Failed to parse or import dataset ZIP archive.');
+    }
   };
 
   const openAnnotator = (sample: DatasetSampleRecord, defaultClassIdx = 0) => {
@@ -427,13 +729,24 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
         }}
       />
       <input
+        ref={zipInputRef}
+        type="file"
+        accept=".zip,application/zip"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0] ?? null;
+          void handleImportDatasetZip(f);
+          e.currentTarget.value = '';
+        }}
+      />
+      <input
         ref={tfliteInputRef}
         type="file"
         accept=".img,.bin,.tflite"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
-          if (f) void onFlashVelaModel({ localFile: f });
+          if (f) void onFlashVelaModel({ localFile: f, flashAddress });
           e.currentTarget.value = '';
         }}
       />
@@ -506,24 +819,141 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
 
               <button
                 type="button"
+                disabled={Boolean(uploadProgress?.active)}
                 onClick={() => fileInputRef.current?.click()}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] whitespace-nowrap"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] disabled:opacity-50 whitespace-nowrap"
               >
                 <Upload className="w-3.5 h-3.5 text-[#0078D4]" />
                 <span>Upload Dataset Images</span>
               </button>
 
+              <button
+                type="button"
+                disabled={Boolean(uploadProgress?.active)}
+                onClick={() => zipInputRef.current?.click()}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] disabled:opacity-50 whitespace-nowrap"
+              >
+                <FolderArchive className="w-3.5 h-3.5 text-[#0078D4]" />
+                <span>Import Dataset (ZIP)</span>
+              </button>
+
               {samples.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => openAnnotator(samples[0], 0)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#EFF6FC] border border-[#C7E0F4] hover:bg-[#DEECF9] text-[#005A9E] text-[11px] font-medium whitespace-nowrap"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                  <span>Open Batch Annotator ({samples.length} images)</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={Boolean(uploadProgress?.active)}
+                    onClick={() => openAnnotator(samples[0], 0)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#EFF6FC] border border-[#C7E0F4] hover:bg-[#DEECF9] text-[#005A9E] text-[11px] font-medium disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Open Batch Annotator ({samples.length} images)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isDownloadingDataset || Boolean(uploadProgress?.active)}
+                    onClick={async () => {
+                      setApiError(null);
+                      setIsDownloadingDataset(true);
+                      try {
+                        const resp = await fetch(`/api/datasets/${encodeURIComponent(dataset.id)}/export`);
+                        if (!resp.ok) {
+                          const errData = (await resp.json().catch(() => null)) as { error?: string } | null;
+                          throw new Error(errData?.error || `Failed to download dataset (${resp.status})`);
+                        }
+                        const blob = await resp.blob();
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        const safeName =
+                          dataset.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') ||
+                          dataset.id;
+                        a.download = `${safeName}_dataset.zip`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                      } catch (err) {
+                        setApiError((err as Error).message);
+                      } finally {
+                        setIsDownloadingDataset(false);
+                      }
+                    }}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {isDownloadingDataset ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0078D4]" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5 text-[#0078D4]" />
+                    )}
+                    <span>{isDownloadingDataset ? 'Preparing ZIP...' : 'Download Dataset (ZIP)'}</span>
+                  </button>
+                </>
               )}
             </div>
+
+            {uploadProgress?.active && (
+              <div className="p-3 rounded border border-[#C7E0F4] bg-[#EFF6FC] space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-[#005A9E]">
+                  <span className="flex items-center gap-1.5">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    {uploadProgress.phase === 'parsing'
+                      ? `Reading ${uploadProgress.currentFile} (matching COCO JSON / YOLOv5 .txt)...`
+                      : `${uploadProgress.sourceLabel}: ${uploadProgress.current}/${uploadProgress.total} — ${uploadProgress.currentFile}${uploadProgress.currentBoxes > 0 ? ` (${uploadProgress.currentBoxes} box${uploadProgress.currentBoxes === 1 ? '' : 'es'})` : ' (0 box)'}`}
+                  </span>
+                  <span className="font-mono-tabular">
+                    {uploadProgress.total > 0
+                      ? `${Math.round((uploadProgress.current / uploadProgress.total) * 100)}%`
+                      : '—'}
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded bg-white border border-[#C7E0F4] overflow-hidden">
+                  <div
+                    className="h-full bg-[#0078D4] transition-all"
+                    style={{
+                      width:
+                        uploadProgress.total > 0
+                          ? `${Math.round((uploadProgress.current / uploadProgress.total) * 100)}%`
+                          : '15%',
+                    }}
+                  />
+                </div>
+                <div className="flex flex-wrap gap-3 text-[10px] font-mono-tabular text-[#323130]">
+                  <span>Uploaded: {uploadProgress.uploadedCount}</span>
+                  <span>Boxes: {uploadProgress.totalBoxes}</span>
+                  <span>Background (0 box): {uploadProgress.backgroundCount}</span>
+                  {uploadProgress.failedCount > 0 && (
+                    <span className="text-[#A4262C]">Failed: {uploadProgress.failedCount}</span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {importSummary && !uploadProgress?.active && (
+              <div className="flex items-start justify-between gap-2 px-3 py-2 rounded border border-[#C7E0F4] bg-[#F4F9FD] text-[11px] text-[#201F1E]">
+                <div className="space-y-0.5">
+                  <div className="font-medium text-[#005A9E]">
+                    Import complete ({importSummary.formatLabel}): {importSummary.uploadedCount} images uploaded · {importSummary.totalBoxes} boxes · {importSummary.backgroundCount} background (0 box)
+                    {importSummary.failedCount > 0 ? ` · ${importSummary.failedCount} failed` : ''}
+                  </div>
+                  {importSummary.addedClasses.length > 0 && (
+                    <div className="text-[#323130]">
+                      Added classes: <span className="font-mono-tabular">{importSummary.addedClasses.join(', ')}</span>
+                    </div>
+                  )}
+                  {importSummary.warnings.map((w, idx) => (
+                    <div key={idx} className="text-[#9A6700]">
+                      • {w}
+                    </div>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setImportSummary(null)}
+                  className="p-0.5 hover:bg-black/5 rounded shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
 
             {/* Class Distribution & Sample Grid */}
             <div className="flex flex-wrap gap-2 text-[11px]">
@@ -531,6 +961,7 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                 const count = samples.filter((s) =>
                   s.yoloAnnotations?.some((b) => b.classId === clsIdx),
                 ).length;
+                const canDelete = count === 0 && dataset.classNames.length > 1;
                 return (
                   <div
                     key={clsName}
@@ -542,6 +973,18 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                     />
                     <span className="font-medium text-[#201F1E]">{clsName}</span>
                     <span className="font-mono-tabular text-[#605E5C]">({count})</span>
+                    {canDelete && (
+                      <button
+                        type="button"
+                        disabled={deletingClassIdx !== null}
+                        onClick={() => void handleDeleteEmptyClass(clsIdx)}
+                        title={`Delete empty class "${clsName}"`}
+                        aria-label={`Delete empty class ${clsName}`}
+                        className="ml-0.5 p-0.5 rounded text-[#8A8886] hover:text-[#A4262C] hover:bg-[#FDE7E9] transition-colors disabled:opacity-40"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
                   </div>
                 );
               })}
@@ -606,17 +1049,28 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
               </div>
               <button
                 type="button"
-                disabled={annotatedSamplesCount === 0}
+                disabled={annotatedSamplesCount === 0 || isTrainingActive}
                 onClick={() => void onStartTraining(modelArch, hyperparams)}
                 title={
                   annotatedSamplesCount === 0
                     ? 'Annotate at least 1 sample in Step 1 first'
-                    : 'Run ModelAssistant training on Colab T4 GPU'
+                    : isTrainingActive
+                      ? 'Training job is currently running'
+                      : 'Run ModelAssistant training on Colab T4 GPU'
                 }
-                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium disabled:opacity-50 whitespace-nowrap"
+                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
               >
-                <Play className="w-3.5 h-3.5" />
-                <span>Start Training (ModelAssistant)</span>
+                {isTrainingActive ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>{activeTrainingLabel}</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-3.5 h-3.5" />
+                    <span>Start Training (ModelAssistant)</span>
+                  </>
+                )}
               </button>
             </div>
 
@@ -766,12 +1220,22 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    disabled={annotatedSamplesCount === 0}
+                    disabled={annotatedSamplesCount === 0 || isTrainingActive}
                     onClick={() => void onStartTraining(modelArch, hyperparams)}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[11px] font-medium disabled:opacity-50 whitespace-nowrap"
+                    title={isTrainingActive ? 'Training job is currently running' : 'Start a new training job'}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[11px] font-medium disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
                   >
-                    <Play className="w-3 h-3" />
-                    <span>Run Training Job</span>
+                    {isTrainingActive ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>{activeTrainingLabel}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3 h-3" />
+                        <span>Run Training Job</span>
+                      </>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -909,27 +1373,46 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-[13px] font-semibold text-[#201F1E]">
-                  4. Deploy *_vela.tflite / WiseEye2 Combined .img to Grove Vision AI V2
+                  4. Direct WebSerial Flash (*_vela.tflite / Combined .img) to Grove Vision AI V2
                 </h3>
                 <p className="text-[11px] text-[#605E5C]">
-                  Browser WebSerial (WE2 ROM Option 1 @ 0x000000) flashes combined <span className="font-mono-tabular">.img</span> images safely. Standalone <span className="font-mono-tabular">*_vela.tflite</span> files are blocked from overwriting <span className="font-mono-tabular">0x000000</span> and should be flashed to offset <span className="font-mono-tabular">0xB7B000</span> via <span className="font-mono-tabular">xmodem_send.py</span> below.
+                  Flashes standalone <span className="font-mono-tabular">*_vela.tflite</span> models directly from the browser using the Seeed/Himax WE2 bootloader protocol (auto-RTS reset, 128B address preamble, XMODEM-CRC, reboot, and <span className="font-mono-tabular">AT+INFO</span> metadata sync). Firmware at <span className="font-mono-tabular">0x000000</span> stays protected.
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="WE2 Flash Slot Address"
+                  value={flashAddress}
+                  onChange={(e) => setFlashAddress(Number(e.target.value))}
+                  disabled={xmodemProgress.active}
+                  className="px-2 py-1.5 rounded border border-[#D2D0CE] bg-white text-[11px] font-mono-tabular text-[#201F1E] focus:outline-none focus:border-[#0078D4] disabled:opacity-50"
+                >
+                  {WE2_FLASH_SLOTS.map((slot) => (
+                    <option key={slot.value} value={slot.value}>
+                      {slot.label}
+                    </option>
+                  ))}
+                </select>
                 <button
                   type="button"
+                  disabled={xmodemProgress.active}
                   onClick={() => tfliteInputRef.current?.click()}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] whitespace-nowrap"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] disabled:opacity-50 whitespace-nowrap"
                 >
                   <Upload className="w-3.5 h-3.5 text-[#0078D4]" />
-                  <span>Flash Local .img / .tflite</span>
+                  <span>Flash Local .tflite / .img</span>
                 </button>
                 <button
                   type="button"
                   disabled={!activeJob?.tfliteVelaKey || xmodemProgress.active}
                   onClick={() => {
                     if (activeJob?.tfliteVelaKey) {
-                      void onFlashVelaModel({ modelKey: activeJob.tfliteVelaKey });
+                      void onFlashVelaModel({
+                        modelKey: activeJob.tfliteVelaKey,
+                        flashAddress,
+                        modelName: `${activeJob.id}_${activeJob.modelArch}`,
+                        classNames: activeJob.classNames,
+                      });
                     }
                   }}
                   className="flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium disabled:opacity-50 whitespace-nowrap"
@@ -966,7 +1449,8 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                       </div>
                       <div className="text-[11px] text-[#605E5C] font-mono-tabular">
                         SRAM: {activeJob.metrics.npuSramKb ? `${activeJob.metrics.npuSramKb} KB / 512 KB` : '—'} ·
-                        Size: {activeJob.metrics.modelSizeKb} KB · mAP50: {activeJob.metrics.latestMap50.toFixed(3)}
+                        Size: {activeJob.metrics.modelSizeKb} KB · mAP50: {activeJob.metrics.latestMap50.toFixed(3)} ·
+                        Slot: {formatHexAddress(flashAddress)}
                       </div>
                     </div>
                   </div>
@@ -980,16 +1464,90 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                   </a>
                 </div>
 
-                <div className="p-2.5 rounded bg-[#1E1E1E] text-[#D4D4D4] text-[11px] font-mono-tabular overflow-x-auto">
-                  {`# Himax WE2 CLI Flash Reference (Offset 0xB7B000):\npython3 xmodem/xmodem_send.py --port=/dev/ttyACM0 --baudrate=921600 --protocol=xmodem --file=output.img --model="model_int8_vela.tflite 0xB7B000 0x00000"`}
+                <div className="p-2.5 rounded bg-[#1E1E1E] text-[#D4D4D4] text-[11px] font-mono-tabular overflow-x-auto whitespace-pre">
+                  {`# Optional CLI Equivalent (Slot ${formatHexAddress(flashAddress)}):\npython3 xmodem/xmodem_send.py --port=COMx --baudrate=921600 --protocol=xmodem --model="model_int8_vela.tflite ${formatHexAddress(flashAddress)} 0x00000"`}
                 </div>
               </div>
             ) : (
               <div className="p-4 rounded border border-dashed border-[#D2D0CE] bg-[#FAF9F8] text-[12px] text-[#605E5C] text-center">
                 No compiled Vela artifact yet. Run training in Step 3 or select a local{' '}
-                <span className="font-mono-tabular">*_vela.tflite</span> file above to flash via WE2 XMODEM.
+                <span className="font-mono-tabular">*_vela.tflite</span> / <span className="font-mono-tabular">.img</span> file above to flash directly via WE2 XMODEM.
               </div>
             )}
+
+            {(() => {
+              const completedHistory = trainingJobs.filter(
+                (j) => j.status === 'completed' && Boolean(j.tfliteVelaKey),
+              );
+              if (completedHistory.length <= 1 && (!completedHistory.length || completedHistory[0]?.id === activeJob?.id)) {
+                return null;
+              }
+              return (
+                <div className="space-y-2 pt-2 border-t border-[#E1DFDD]">
+                  <div className="text-[11px] font-semibold text-[#323130]">
+                    Completed Trained Models ({completedHistory.length})
+                  </div>
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                    {completedHistory.map((job) => {
+                      const isCurrent = job.id === activeJob?.id;
+                      return (
+                        <div
+                          key={job.id}
+                          onClick={() => onSelectJob?.(job)}
+                          className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded border text-[11px] transition-colors ${
+                            onSelectJob ? 'cursor-pointer' : ''
+                          } ${
+                            isCurrent
+                              ? 'border-[#0078D4] bg-[#EFF6FC]'
+                              : 'border-[#E1DFDD] bg-[#FAF9F8] hover:border-[#0078D4]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono-tabular font-medium text-[#201F1E] truncate">
+                              {job.id} · {job.modelArch} ({job.hyperparams.inputSize}px)
+                            </div>
+                            <div className="text-[10px] text-[#605E5C] font-mono-tabular truncate">
+                              mAP50: {job.metrics.latestMap50.toFixed(3)} · Size: {job.metrics.modelSizeKb} KB
+                              {job.classNames && job.classNames.length > 0
+                                ? ` · Labels: ${job.classNames.join(', ')}`
+                                : ' · Labels: (legacy)'}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <a
+                              href={`/api/storage/object?key=${encodeURIComponent(job.tfliteVelaKey!)}`}
+                              download={`${job.id}_${job.modelArch}_vela.tflite`}
+                              onClick={(e) => e.stopPropagation()}
+                              className="px-2 py-1 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[10px] text-[#201F1E]"
+                            >
+                              Download
+                            </a>
+                            <button
+                              type="button"
+                              disabled={xmodemProgress.active}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectJob?.(job);
+                                void onFlashVelaModel({
+                                  modelKey: job.tfliteVelaKey!,
+                                  flashAddress,
+                                  modelName: `${job.id}_${job.modelArch}`,
+                                  classNames: job.classNames,
+                                });
+                              }}
+                              className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[10px] font-medium disabled:opacity-50"
+                            >
+                              <Zap className="w-3 h-3" />
+                              <span>Flash</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>

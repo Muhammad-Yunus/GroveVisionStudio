@@ -5,6 +5,7 @@ Executed by server.ts inside Google Colab T4 GPU runtime (or local Linux host wi
 Outputs structured JSON lines on stdout for real-time SSE telemetry streaming.
 """
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -19,6 +20,14 @@ def emit(event_type: str, **payload):
     print(json.dumps({"event": event_type, **payload}), flush=True)
 
 
+def build_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def stream_subprocess(cmd: list[str], cwd: Path) -> tuple[int, list[str]]:
     """Run subprocess with real-time line-by-line log streaming so Colab/UI never stalls silently."""
     proc = subprocess.Popen(
@@ -27,7 +36,10 @@ def stream_subprocess(cmd: list[str], cwd: Path) -> tuple[int, list[str]]:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
+        env=build_subprocess_env(),
     )
     lines: list[str] = []
     assert proc.stdout is not None
@@ -38,6 +50,33 @@ def stream_subprocess(cmd: list[str], cwd: Path) -> tuple[int, list[str]]:
             emit("log", message=clean)
     rc = proc.wait()
     return rc, lines
+
+
+def extract_error_summary(lines: list[str]) -> str:
+    """Return the most informative error line from a failed subprocess output tail."""
+    for line in reversed(lines):
+        stripped = line.strip()
+        if stripped and any(
+            token in stripped
+            for token in (
+                "Error:",
+                "Exception:",
+                "ModuleNotFoundError:",
+                "ImportError:",
+                "RuntimeError:",
+                "FileNotFoundError:",
+                "AssertionError:",
+                "ValueError:",
+                "KeyError:",
+                "TypeError:",
+                "OSError:",
+            )
+        ):
+            return stripped
+    for line in reversed(lines):
+        if line.strip():
+            return line.strip()
+    return ""
 
 
 def normalize_and_measure_image(src_img: Path, dst_base: Path) -> tuple[str, int, int]:
@@ -77,25 +116,31 @@ def prepare_coco_dataset(manifest_path: Path, work_dir: Path):
     for split in ("train", "val"):
         (work_dir / split).mkdir(parents=True, exist_ok=True)
 
-    # Filter samples that exist and have at least 1 annotation box
+    # Keep all existing images, including 0-box negative/background samples (filter_empty_gt=False)
     valid_samples = []
     for s in samples:
         src_img = Path(s["localImagePath"])
-        boxes = s.get("yoloAnnotations", [])
-        if src_img.exists() and len(boxes) > 0:
+        if src_img.exists():
             valid_samples.append(s)
 
-    if not valid_samples:
+    annotated_indices = [
+        i for i, s in enumerate(valid_samples) if len(s.get("yoloAnnotations", [])) > 0
+    ]
+    if not annotated_indices:
         raise RuntimeError(
             "No annotated bounding boxes found in dataset. Annotate at least one sample before training."
         )
 
-    # Ensure both train and val splits have at least 1 sample
-    has_val = any(s.get("split") == "val" for s in valid_samples)
-    if not has_val and len(valid_samples) >= 2:
-        val_count = max(1, round(len(valid_samples) * 0.2))
-        for i in range(len(valid_samples) - val_count, len(valid_samples)):
-            valid_samples[i]["split"] = "val"
+    # Ensure val split has at least 1 annotated sample when >= 2 annotated images exist
+    has_val_annotated = any(
+        valid_samples[i].get("split") == "val" for i in annotated_indices
+    )
+    if not has_val_annotated and len(annotated_indices) >= 2:
+        val_count = max(1, round(len(annotated_indices) * 0.2))
+        for idx in annotated_indices[-val_count:]:
+            valid_samples[idx]["split"] = "val"
+
+    negative_count = len(valid_samples) - len(annotated_indices)
 
     categories = [{"id": idx, "name": name, "supercategory": "object"} for idx, name in enumerate(classes)]
     coco_splits = {
@@ -161,7 +206,7 @@ def prepare_coco_dataset(manifest_path: Path, work_dir: Path):
         ann_path = work_dir / split / "_annotations.coco.json"
         ann_path.write_text(json.dumps(coco_splits[split], indent=2), encoding="utf-8")
 
-    return classes, len(coco_splits["train"]["images"]), len(coco_splits["val"]["images"])
+    return classes, len(coco_splits["train"]["images"]), len(coco_splits["val"]["images"]), negative_count
 
 
 def _disable_transform_recursive(node, target_substr: str):
@@ -205,7 +250,7 @@ def write_derived_sscma_config(
     derived_cfg = work_dir / "grove_vision_sscma_config.py"
     classes_tuple = tuple(classes)
     val_interval = max(1, min(10, epochs // 5))
-    data_root_str = str(work_dir.resolve()).rstrip("/") + "/"
+    data_root_str = work_dir.resolve().as_posix().rstrip("/") + "/"
     effective_batch = max(1, min(batch_size, max(1, train_count)))
 
     try:
@@ -215,6 +260,7 @@ def write_derived_sscma_config(
     except Exception:
         has_cuda = False
 
+    has_tensorboard = importlib.util.find_spec("tensorboard") is not None
     workers = 2 if has_cuda else 0
     val_workers = 1 if has_cuda else 0
     persistent_workers = "True" if has_cuda else "False"
@@ -299,23 +345,96 @@ if 'train_cfg' in locals() and isinstance(train_cfg, dict):
     train_cfg['max_epochs'] = {epochs}
     train_cfg['val_interval'] = {val_interval}
 
+def _gv_type_name(t):
+    if isinstance(t, str):
+        return t
+    if isinstance(t, type):
+        return t.__name__
+    return f"{{repr(t)}} {{str(t)}}" if t is not None else ''
+
 def _gv_patch_prob(seq, match_sub, new_prob):
     if not isinstance(seq, list):
         return
     for step in seq:
         if isinstance(step, dict):
-            t = step.get('type')
-            tname = getattr(t, '__name__', str(t or ''))
-            if match_sub in tname:
+            if match_sub in _gv_type_name(step.get('type')):
                 step['prob'] = new_prob
             for v in step.values():
                 if isinstance(v, list):
                     _gv_patch_prob(v, match_sub, new_prob)
 
+def _gv_disable_mosaic_safely(seq, target_size, seen_ids):
+    if not isinstance(seq, list) or id(seq) in seen_ids:
+        return
+    seen_ids.add(id(seq))
+    insert_at = None
+    has_letter_before_affine = False
+    for idx, step in enumerate(seq):
+        if not isinstance(step, dict):
+            continue
+        tname = _gv_type_name(step.get('type'))
+        if 'Mosaic' in tname or 'MixUp' in tname:
+            step['prob'] = 0.0
+            if 'Mosaic' in tname and insert_at is None:
+                insert_at = idx + 1
+        elif 'LetterResize' in tname:
+            has_letter_before_affine = True
+        elif 'RandomAffine' in tname:
+            step['border'] = (0, 0)
+            if insert_at is None:
+                insert_at = idx
+    if not has_letter_before_affine and insert_at is not None:
+        seq.insert(
+            insert_at,
+            dict(
+                type='sscma.datasets.transforms.LetterResize',
+                scale=(target_size, target_size),
+                allow_scale_up=True,
+                pad_val=dict(img=114),
+            ),
+        )
+    elif not has_letter_before_affine and seq:
+        # Fallback: resize right before PackDetInputs if neither Mosaic nor RandomAffine existed
+        pack_idx = next(
+            (i for i, s in enumerate(seq) if isinstance(s, dict) and 'PackDetInputs' in _gv_type_name(s.get('type'))),
+            len(seq),
+        )
+        seq.insert(
+            pack_idx,
+            dict(
+                type='sscma.datasets.transforms.LetterResize',
+                scale=(target_size, target_size),
+                allow_scale_up=True,
+                pad_val=dict(img=114),
+            ),
+        )
+
+_gv_ds_pipeline = (
+    train_dataloader['dataset'].get('pipeline')
+    if 'train_dataloader' in locals() and isinstance(train_dataloader, dict) and isinstance(train_dataloader.get('dataset'), dict)
+    else None
+)
+
 if not {str(augment_flip)}:
     _gv_patch_prob(locals().get('train_pipeline'), 'RandomFlip', 0.0)
+    if _gv_ds_pipeline is not None and _gv_ds_pipeline is not locals().get('train_pipeline'):
+        _gv_patch_prob(_gv_ds_pipeline, 'RandomFlip', 0.0)
 if not {str(augment_mosaic)}:
-    _gv_patch_prob(locals().get('train_pipeline'), 'Mosaic', 0.0)
+    _gv_seen = set()
+    _gv_disable_mosaic_safely(locals().get('train_pipeline'), {imgsz}, _gv_seen)
+    _gv_disable_mosaic_safely(_gv_ds_pipeline, {imgsz}, _gv_seen)
+    del _gv_seen
+
+del _gv_type_name, _gv_patch_prob, _gv_disable_mosaic_safely, _gv_ds_pipeline
+
+if not {str(has_tensorboard)}:
+    if 'vis_backends' in locals() and isinstance(vis_backends, list):
+        vis_backends = [
+            b for b in vis_backends
+            if not (isinstance(b, dict) and 'Tensorboard' in str(b.get('type', '')))
+        ]
+        if 'visualizer' in locals() and isinstance(visualizer, dict):
+            visualizer['vis_backends'] = vis_backends
 """
     raw = raw + tail_block
     derived_cfg.write_text(raw, encoding="utf-8")
@@ -383,14 +502,16 @@ def main():
     output_dir = work_dir / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
     stage = "INIT"
+    last_subprocess_lines: list[str] = []
 
     try:
         stage = "STAGE 1/5: COCO Dataset"
         emit("log", message=f"[{stage}] Exporting COCO JSON dataset in {work_dir}...")
-        classes, train_count, val_count = prepare_coco_dataset(Path(args.manifest), work_dir)
+        classes, train_count, val_count, negative_count = prepare_coco_dataset(Path(args.manifest), work_dir)
+        neg_note = f", {negative_count} background/negative" if negative_count > 0 else ", 0 background/negative"
         emit(
             "log",
-            message=f"[{stage}] Ready: {train_count} train / {val_count} val images · Classes ({len(classes)}): {', '.join(classes)}",
+            message=f"[{stage}] Ready: {train_count} train / {val_count} val images{neg_note} · Classes ({len(classes)}): {', '.join(classes)}",
         )
 
         config_map = {
@@ -440,7 +561,10 @@ def main():
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
+            env=build_subprocess_env(),
         )
 
         epoch_re = re.compile(r"Epoch\((?:train|val)\)\s*\[(\d+)\]")
@@ -453,9 +577,14 @@ def main():
         map_re = re.compile(r"(?:coco/)?bbox_mAP:\s*([0-9.]+)")
 
         current_epoch = 0
+        train_tail: list[str] = []
         assert proc.stdout is not None
         for line in proc.stdout:
             clean = line.rstrip()
+            if clean:
+                train_tail.append(clean)
+                if len(train_tail) > 150:
+                    train_tail.pop(0)
             emit("log", message=clean)
             m_ep = epoch_re.search(clean)
             m_loss = loss_re.search(clean)
@@ -482,7 +611,10 @@ def main():
 
         train_rc = proc.wait()
         if train_rc != 0:
-            raise RuntimeError(f"ModelAssistant tools/train.py exited with status {train_rc}.")
+            last_subprocess_lines = train_tail
+            summary = extract_error_summary(train_tail)
+            detail = f" Root cause: {summary}" if summary else ""
+            raise RuntimeError(f"ModelAssistant tools/train.py exited with status {train_rc}.{detail}")
 
         checkpoints = (
             sorted(output_dir.glob("best_*.pth"), key=lambda p: p.stat().st_mtime)
@@ -519,7 +651,7 @@ def main():
                 "--work-dir",
                 str(recovery_dir),
                 "--cfg-options",
-                f"load_from={pruned_ckpt}",
+                f"load_from={pruned_ckpt.as_posix()}",
                 f"train_cfg.max_epochs={recovery_epochs}",
                 "train_cfg.val_interval=1",
                 "default_hooks.checkpoint.interval=1",
@@ -568,9 +700,12 @@ def main():
                 "--work-dir",
                 str(output_dir),
             ]
-            exp_rc, _ = stream_subprocess(exp_cmd, sscma_dir)
+            exp_rc, exp_lines = stream_subprocess(exp_cmd, sscma_dir)
             if exp_rc != 0:
-                raise RuntimeError(f"ModelAssistant tools/export.py (--format onnx) failed with exit code {exp_rc}.")
+                last_subprocess_lines = exp_lines[-150:]
+                summary = extract_error_summary(last_subprocess_lines)
+                detail = f" Root cause: {summary}" if summary else ""
+                raise RuntimeError(f"ModelAssistant tools/export.py (--format onnx) failed with exit code {exp_rc}.{detail}")
 
             onnx_files = sorted(output_dir.glob("*.onnx"), key=lambda p: p.stat().st_mtime)
             if not onnx_files:
@@ -642,7 +777,10 @@ def main():
                 pass
         combined_out = "\n".join(exp_lines)
         if exp_rc != 0:
-            raise RuntimeError(f"ModelAssistant tools/export.py (--format vela) failed with exit code {exp_rc}.")
+            last_subprocess_lines = exp_lines[-150:]
+            summary = extract_error_summary(last_subprocess_lines)
+            detail = f" Root cause: {summary}" if summary else ""
+            raise RuntimeError(f"ModelAssistant tools/export.py (--format vela) failed with exit code {exp_rc}.{detail}")
 
         sram_kb = None
         sram_match = re.search(r"Total SRAM used\s+([0-9.]+)\s*KiB", combined_out, re.IGNORECASE)
@@ -686,8 +824,16 @@ def main():
     except Exception as exc:
         tb = traceback.format_exc()
         trace_file = work_dir / "error_trace.log"
+        trace_sections = [f"[{stage}] {exc}", "", tb]
+        if last_subprocess_lines:
+            trace_sections.extend(
+                [
+                    "--- Subprocess Output Tail (last lines) ---",
+                    "\n".join(last_subprocess_lines),
+                ]
+            )
         try:
-            trace_file.write_text(f"[{stage}] {exc}\n\n{tb}", encoding="utf-8")
+            trace_file.write_text("\n".join(trace_sections), encoding="utf-8")
         except Exception:
             pass
         for tb_line in tb.splitlines():

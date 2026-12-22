@@ -1,4 +1,4 @@
-import type { LineEnding, SscmaInferencePayload } from '../types/studio';
+import type { DeviceModelInfo, LineEnding, SscmaInferencePayload } from '../types/studio';
 
 export interface SerialOpenOptionsLike {
   baudRate: number;
@@ -25,16 +25,18 @@ export interface SerialPortLike {
   removeEventListener?: (type: string, listener: EventListenerOrEventListenerObject) => void;
 }
 
-export interface NavigatorWithSerial extends Navigator {
-  serial?: {
-    requestPort(options?: {
-      filters?: Array<{ usbVendorId?: number; usbProductId?: number }>;
-    }): Promise<SerialPortLike>;
-    getPorts?: () => Promise<SerialPortLike[]>;
-    addEventListener?: (type: string, listener: EventListenerOrEventListenerObject) => void;
-    removeEventListener?: (type: string, listener: EventListenerOrEventListenerObject) => void;
-  };
+export interface SerialApiLike {
+  requestPort(options?: {
+    filters?: Array<{ usbVendorId?: number; usbProductId?: number }>;
+  }): Promise<SerialPortLike>;
+  getPorts?: () => Promise<SerialPortLike[]>;
+  addEventListener?: (type: string, listener: EventListenerOrEventListenerObject) => void;
+  removeEventListener?: (type: string, listener: EventListenerOrEventListenerObject) => void;
 }
+
+export type NavigatorWithSerial = Omit<Navigator, 'serial'> & {
+  serial?: SerialApiLike;
+};
 
 export function isWebSerialSupported(): boolean {
   return typeof navigator !== 'undefined' && 'serial' in navigator;
@@ -68,33 +70,90 @@ export function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function formatSerialOpenError(
+  err: unknown,
+  port: SerialPortLike,
+  baudRate: number,
+  conflictHint?: string | null,
+): string {
+  const baseMsg = err instanceof Error ? err.message : String(err);
+  const portId = formatPortIds(port);
+  const lower = baseMsg.toLowerCase();
+
+  if (conflictHint) {
+    return `${conflictHint}${portId}`;
+  }
+
+  if (lower.includes('already open') || (port.readable !== null || port.writable !== null)) {
+    return (
+      `${baseMsg}${portId} — Port masih terbuka di tab atau sesi lain. ` +
+      'Tutup tab browser lain yang mengakses serial (mis. SenseCraft AI), cabut lalu pasang ulang USB, atau refresh halaman.'
+    );
+  }
+
+  if (lower.includes('failed to open serial port')) {
+    const hints = [
+      'Pastikan tidak ada aplikasi lain yang memakai port COM ini (Arduino IDE Serial Monitor, VS Code/PlatformIO, PuTTY, atau tab browser lain).',
+      `Periksa apakah Anda memilih port Grove Vision V2 (CH343/CH340, bukan port lain) @ ${baudRate} bps.`,
+      'Pada Windows, pastikan driver WCH CH343/CH340 terinstal di Device Manager (tanpa tanda seru kuning) dan gunakan kabel USB data (bukan charge-only).',
+      'Coba cabut dan pasang ulang kabel USB, lalu klik Connect lagi.',
+    ];
+    return `${baseMsg}${portId} @ ${baudRate} bps\n  Tips: ${hints.join(' | ')}`;
+  }
+
+  return `${baseMsg}${portId}`;
+}
+
 export async function openSerialPortWithBuffer(
   port: SerialPortLike,
   options: SerialOpenOptionsLike,
+  onInfo?: (msg: string) => void,
 ): Promise<void> {
+  const baseOptions: SerialOpenOptionsLike = {
+    baudRate: options.baudRate,
+    dataBits: options.dataBits ?? 8,
+    stopBits: options.stopBits ?? 1,
+    parity: options.parity ?? 'none',
+  };
+
   try {
     await port.open({
-      baudRate: options.baudRate,
-      dataBits: options.dataBits ?? 8,
-      stopBits: options.stopBits ?? 1,
-      parity: options.parity ?? 'none',
+      ...baseOptions,
       bufferSize: options.bufferSize ?? 65536,
       flowControl: options.flowControl ?? 'none',
     });
+    return;
   } catch (err) {
     const name = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
     const msg = err instanceof Error ? err.message.toLowerCase() : '';
-    // Only retry without optional bufferSize/flowControl if options were rejected (TypeError) or if port had an unclosed handle race;
-    // do not mask genuine InvalidStateError ("already open") or NotFoundError.
+
+    // Retry without optional bufferSize/flowControl if rejected by browser/driver
     if (name === 'TypeError' || msg.includes('buffersize') || msg.includes('flowcontrol')) {
-      await port.open({
-        baudRate: options.baudRate,
-        dataBits: options.dataBits ?? 8,
-        stopBits: options.stopBits ?? 1,
-        parity: options.parity ?? 'none',
-      });
+      onInfo?.(`Retrying serial open without bufferSize/flowControl options @ ${options.baudRate} bps...`);
+      await port.open(baseOptions);
       return;
     }
+
+    // Some Windows USB-UART drivers (CH343/CH340) reject large bufferSize or hit a transient handle race with NetworkError
+    if (name === 'NetworkError' || msg.includes('failed to open serial port')) {
+      const retrySteps: Array<{ label: string; opts: SerialOpenOptionsLike }> = [
+        { label: 'default buffer/flowControl', opts: baseOptions },
+        { label: 'minimal baudRate-only options', opts: { baudRate: options.baudRate } },
+      ];
+      for (const step of retrySteps) {
+        await sleepMs(120);
+        try {
+          await port.open(step.opts);
+          onInfo?.(
+            `Opened serial port using compatibility fallback (${step.label}) @ ${options.baudRate} bps${formatPortIds(port)}.`,
+          );
+          return;
+        } catch {
+          // continue to next fallback, then rethrow original error enriched
+        }
+      }
+    }
+
     throw err;
   }
 }
@@ -103,7 +162,7 @@ function attachUsbDisconnectListener(
   port: SerialPortLike,
   onLost: () => void,
 ): () => void {
-  const nav = (typeof navigator !== 'undefined' ? navigator : undefined) as
+  const nav = (typeof navigator !== 'undefined' ? navigator : undefined) as unknown as
     | NavigatorWithSerial
     | undefined;
 
@@ -143,15 +202,18 @@ export class SscmaSerialClient {
   private lineBuffer = '';
   private onLog: (msg: string, level?: 'info' | 'rx' | 'tx' | 'error' | 'success' | 'warn') => void;
   private onInference: (payload: SscmaInferencePayload) => void;
+  private onDeviceModelInfo?: (info: Partial<DeviceModelInfo>) => void;
   private onDisconnect: () => void;
 
   constructor(callbacks: {
     onLog: (msg: string, level?: 'info' | 'rx' | 'tx' | 'error' | 'success' | 'warn') => void;
     onInference: (payload: SscmaInferencePayload) => void;
+    onDeviceModelInfo?: (info: Partial<DeviceModelInfo>) => void;
     onDisconnect: () => void;
   }) {
     this.onLog = callbacks.onLog;
     this.onInference = callbacks.onInference;
+    this.onDeviceModelInfo = callbacks.onDeviceModelInfo;
     this.onDisconnect = callbacks.onDisconnect;
   }
 
@@ -172,26 +234,42 @@ export class SscmaSerialClient {
     return this.port;
   }
 
-  public async connect(baudRate = 921600): Promise<void> {
-    const nav = navigator as NavigatorWithSerial;
+  public async connect(
+    baudRate = 921600,
+    options?: { getConflictReason?: (port: SerialPortLike) => string | null },
+  ): Promise<void> {
+    const nav = navigator as unknown as NavigatorWithSerial;
     if (!nav.serial) {
       throw new Error('WebSerial API is unavailable. Use Chrome/Edge over HTTPS (or localhost).');
     }
 
     const port = await nav.serial.requestPort();
 
+    const conflictHint = options?.getConflictReason?.(port) ?? null;
+    if (conflictHint) {
+      throw new Error(formatSerialOpenError(new Error(conflictHint), port, baudRate, conflictHint));
+    }
+
     if (this.port) {
       await this.disconnect();
     }
 
-    await openSerialPortWithBuffer(port, {
-      baudRate,
-      dataBits: 8,
-      stopBits: 1,
-      parity: 'none',
-      bufferSize: 65536,
-      flowControl: 'none',
-    });
+    try {
+      await openSerialPortWithBuffer(
+        port,
+        {
+          baudRate,
+          dataBits: 8,
+          stopBits: 1,
+          parity: 'none',
+          bufferSize: 65536,
+          flowControl: 'none',
+        },
+        (msg) => this.onLog(msg, 'info'),
+      );
+    } catch (err) {
+      throw new Error(formatSerialOpenError(err, port, baudRate));
+    }
 
     this.port = port;
     this.reading = true;
@@ -403,8 +481,52 @@ export class SscmaSerialClient {
 
   public async queryDeviceInfo(): Promise<void> {
     await this.sendCommand('AT+ID?', 'cr');
+    await new Promise((r) => setTimeout(r, 80));
     await this.sendCommand('AT+MODEL?', 'cr');
+    await new Promise((r) => setTimeout(r, 80));
     await this.sendCommand('AT+INFO?', 'cr');
+  }
+
+  /**
+   * Syncs model metadata (name, classes, size) to SSCMA firmware using Base64-encoded JSON,
+   * matching Seeed SenseCraft Web Toolkit's Device.vue AT+INFO="..." format.
+   */
+  public async setModelInfo(meta: {
+    name: string;
+    classes: string[];
+    sizeBytes: number;
+    algorithm?: string;
+    category?: string;
+    version?: string;
+    modelType?: string;
+    description?: string;
+  }): Promise<boolean> {
+    const infoObj = {
+      name: meta.name,
+      version: meta.version ?? '1.0.0',
+      category: meta.category ?? 'Object Detection',
+      model_type: meta.modelType ?? 'TFLite',
+      algorithm: meta.algorithm ?? 'YOLO',
+      description: meta.description ?? 'Custom Model (Grove Vision Studio)',
+      classes: meta.classes,
+      size: String(meta.sizeBytes),
+      isCustom: true,
+    };
+    const jsonBytes = this.textEncoder.encode(JSON.stringify(infoObj));
+    let binary = '';
+    for (let i = 0; i < jsonBytes.length; i++) {
+      binary += String.fromCharCode(jsonBytes[i]);
+    }
+    const base64 = btoa(binary);
+    if (base64.length > 3800) {
+      this.onLog(
+        `Skipped AT+INFO sync: encoded metadata (${base64.length} bytes) exceeds safe SSCMA limit.`,
+        'warn',
+      );
+      return false;
+    }
+    await this.sendCommand(`AT+INFO="${base64}"`, 'cr');
+    return true;
   }
 
   private async readLoop(): Promise<void> {
@@ -485,10 +607,71 @@ export class SscmaSerialClient {
     }
   }
 
+  private decodeBase64Utf8(raw: string): string {
+    const cleaned = raw.trim().replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (cleaned.length % 4)) % 4;
+    const binary = atob(cleaned + '='.repeat(padLen));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  }
+
+  private parseModelInfoJson(rawInfo: string): Partial<DeviceModelInfo> | null {
+    if (!rawInfo.trim()) return null;
+    let jsonText = rawInfo.trim();
+    if (!jsonText.startsWith('{')) {
+      try {
+        jsonText = this.decodeBase64Utf8(jsonText);
+      } catch {
+        return null;
+      }
+    }
+    try {
+      const obj = JSON.parse(jsonText) as Record<string, unknown>;
+      if (!obj || typeof obj !== 'object') return null;
+      const rawClasses = Array.isArray(obj.classes)
+        ? obj.classes
+        : Array.isArray(obj.labels)
+          ? obj.labels
+          : [];
+      const classes = rawClasses
+        .map((item) => {
+          if (typeof item === 'string') return item.trim();
+          if (item && typeof item === 'object' && 'name' in item) {
+            return String((item as { name?: unknown }).name ?? '').trim();
+          }
+          return '';
+        })
+        .filter(Boolean);
+      const parsedSize = Number(obj.size);
+      return {
+        name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : undefined,
+        version: typeof obj.version === 'string' ? obj.version : undefined,
+        category: typeof obj.category === 'string' ? obj.category : undefined,
+        algorithm: typeof obj.algorithm === 'string' ? obj.algorithm : undefined,
+        modelType: typeof obj.model_type === 'string' ? obj.model_type : undefined,
+        description: typeof obj.description === 'string' ? obj.description : undefined,
+        size: Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : undefined,
+        classes,
+        hasInfoMetadata: true,
+        updatedAt: new Date().toISOString(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   private handleLine(line: string): void {
     if (line.startsWith('{') && line.endsWith('}')) {
       try {
-        const parsed = JSON.parse(line) as SscmaInferencePayload;
+        const parsed = JSON.parse(line) as SscmaInferencePayload & {
+          data?: {
+            model?: { id?: number; type?: number; address?: number; size?: number };
+            info?: string;
+          };
+        };
         if (parsed && typeof parsed === 'object') {
           if (
             parsed.data?.boxes ||
@@ -500,6 +683,59 @@ export class SscmaSerialClient {
             this.onInference(parsed);
             return;
           }
+
+          const respName = String(parsed.name ?? '').toUpperCase();
+          if (parsed.code === 0 && (respName === 'MODEL' || respName === 'MODEL?')) {
+            const m = parsed.data?.model;
+            if (m && typeof m === 'object') {
+              this.onDeviceModelInfo?.({
+                id: typeof m.id === 'number' ? m.id : undefined,
+                type: typeof m.type === 'number' ? m.type : undefined,
+                address: typeof m.address === 'number' ? m.address : undefined,
+                size: typeof m.size === 'number' && m.size > 0 ? m.size : undefined,
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          } else if (respName.startsWith('INFO')) {
+            if (parsed.code !== 0) {
+              this.onDeviceModelInfo?.({
+                classes: [],
+                hasInfoMetadata: false,
+                updatedAt: new Date().toISOString(),
+              });
+            } else {
+              const infoStr = typeof parsed.data?.info === 'string' ? parsed.data.info : '';
+              if (infoStr) {
+                const decoded = this.parseModelInfoJson(infoStr);
+                if (decoded) {
+                  this.onDeviceModelInfo?.(decoded);
+                  this.onLog(
+                    `[AT+INFO] Model: ${decoded.name || 'Unnamed'} · Classes: ${
+                      decoded.classes && decoded.classes.length > 0
+                        ? decoded.classes.join(', ')
+                        : '(none)'
+                    }`,
+                    'info',
+                  );
+                  return;
+                }
+                this.onLog('[AT+INFO] Received malformed metadata payload; falling back to generic labels.', 'warn');
+                this.onDeviceModelInfo?.({
+                  classes: [],
+                  hasInfoMetadata: false,
+                  updatedAt: new Date().toISOString(),
+                });
+              } else if (respName === 'INFO?') {
+                // Device explicitly responded with empty AT+INFO metadata
+                this.onDeviceModelInfo?.({
+                  classes: [],
+                  hasInfoMetadata: false,
+                  updatedAt: new Date().toISOString(),
+                });
+              }
+            }
+          }
+
           this.onLog(`<< ${line.slice(0, 260)}`, 'rx');
           return;
         }
@@ -539,26 +775,42 @@ export class EspSerialMonitor {
     return this.port !== null && !this.disconnectNotified;
   }
 
-  public async selectAndConnect(baudRate = 115200): Promise<SerialPortLike> {
-    const nav = navigator as NavigatorWithSerial;
+  public async selectAndConnect(
+    baudRate = 115200,
+    options?: { getConflictReason?: (port: SerialPortLike) => string | null },
+  ): Promise<SerialPortLike> {
+    const nav = navigator as unknown as NavigatorWithSerial;
     if (!nav.serial) {
       throw new Error('WebSerial API is unavailable. Use Chrome/Edge over HTTPS.');
     }
 
     const port = await nav.serial.requestPort();
 
+    const conflictHint = options?.getConflictReason?.(port) ?? null;
+    if (conflictHint) {
+      throw new Error(formatSerialOpenError(new Error(conflictHint), port, baudRate, conflictHint));
+    }
+
     if (this.port) {
       await this.disconnect();
     }
 
-    await openSerialPortWithBuffer(port, {
-      baudRate,
-      dataBits: 8,
-      stopBits: 1,
-      parity: 'none',
-      bufferSize: 32768,
-      flowControl: 'none',
-    });
+    try {
+      await openSerialPortWithBuffer(
+        port,
+        {
+          baudRate,
+          dataBits: 8,
+          stopBits: 1,
+          parity: 'none',
+          bufferSize: 32768,
+          flowControl: 'none',
+        },
+        (msg) => this.onLog(msg, 'info'),
+      );
+    } catch (err) {
+      throw new Error(formatSerialOpenError(err, port, baudRate));
+    }
 
     this.port = port;
     this.reading = true;
@@ -605,7 +857,7 @@ export class EspSerialMonitor {
   }
 
   public async releaseForEsptool(): Promise<SerialPortLike> {
-    const nav = navigator as NavigatorWithSerial;
+    const nav = navigator as unknown as NavigatorWithSerial;
     if (!nav.serial) {
       throw new Error('WebSerial API is unavailable. Use Chrome/Edge over HTTPS.');
     }
