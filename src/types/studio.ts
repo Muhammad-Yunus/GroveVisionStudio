@@ -338,7 +338,9 @@ export interface EnvironmentCapabilities {
   arduinoCliAvailable: boolean;
   colabGpuAvailable: boolean;
   gpuName: string | null;
+  pythonAvailable?: boolean;
   sscmaAvailable: boolean;
   velaAvailable: boolean;
+  hostPlatform?: string;
   geminiConfigured: boolean;
 }

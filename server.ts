@@ -1,8 +1,10 @@
 import 'dotenv/config';
+import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { execFileSync, spawn } from 'child_process';
 import crypto from 'crypto';
 import multer from 'multer';
@@ -63,6 +65,60 @@ import type {
   YoloBox,
 } from './src/types/studio.ts';
 
+const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+function stripEnvQuotes(raw?: string): string | null {
+  if (!raw) return null;
+  let cleaned = raw.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (!cleaned) return null;
+  if (cleaned === '~') return os.homedir();
+  if (cleaned.startsWith('~/') || cleaned.startsWith('~\\')) {
+    return path.join(os.homedir(), cleaned.slice(2));
+  }
+  return cleaned;
+}
+
+function detectAppRoot(): string {
+  const explicit = stripEnvQuotes(process.env.APP_ROOT || process.env.GROVE_STUDIO_ROOT);
+  if (explicit) {
+    const resolved = path.isAbsolute(explicit) ? explicit : path.resolve(process.cwd(), explicit);
+    if (fs.existsSync(resolved)) return resolved;
+  }
+  const starts = [...new Set([SERVER_DIR, process.cwd()])];
+  const markers = [
+    path.join('server', 'workers', 'train_sscma.py'),
+    path.join('.tools', 'ModelAssistant', 'tools', 'train.py'),
+    path.join('.venv-sscma', 'Scripts', 'python.exe'),
+    path.join('.venv-sscma', 'bin', 'python'),
+  ];
+  for (const start of starts) {
+    let dir = start;
+    for (let depth = 0; depth < 4; depth++) {
+      if (markers.some((m) => fs.existsSync(path.join(dir, m)))) {
+        return dir;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return SERVER_DIR;
+}
+
+const APP_ROOT = detectAppRoot();
+// Also load APP_ROOT/.env when launched from a wrapper subfolder (e.g. native/ or native/dist/).
+const appEnvPath = path.join(APP_ROOT, '.env');
+if (path.resolve(appEnvPath) !== path.resolve(process.cwd(), '.env') && fs.existsSync(appEnvPath)) {
+  dotenv.config({ path: appEnvPath, override: false });
+}
+const TOOL_SEARCH_ROOTS = [...new Set([APP_ROOT, process.cwd(), SERVER_DIR])];
+
 const log = createLogger('server');
 const httpLog = createLogger('http');
 const PORT = Number(process.env.PORT || 3000);
@@ -96,14 +152,41 @@ const activeChildProcs = new Set<ReturnType<typeof spawn>>();
 
 let cachedCapabilities: { expiresAt: number; value: EnvironmentCapabilities } | null = null;
 
-function commandExists(cmd: string): boolean {
+function normalizeEnvPaths(raw?: string): string[] {
+  const cleaned = stripEnvQuotes(raw);
+  if (!cleaned) return [];
+  if (path.isAbsolute(cleaned)) return [cleaned];
+  return [...new Set(TOOL_SEARCH_ROOTS.map((root) => path.resolve(root, cleaned)))];
+}
+
+function normalizeEnvPath(raw?: string): string | null {
+  const resolved = normalizeEnvPaths(raw);
+  return resolved[0] ?? null;
+}
+
+function findCommandPaths(cmd: string): string[] {
   try {
     const lookupBin = IS_WINDOWS ? 'where' : 'which';
-    execFileSync(lookupBin, [cmd], { stdio: 'ignore', timeout: 2000 });
-    return true;
+    const out = execFileSync(lookupBin, [cmd], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    });
+    return out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
   } catch {
-    return false;
+    return [];
   }
+}
+
+function commandExists(cmd: string): boolean {
+  return findCommandPaths(cmd).length > 0;
+}
+
+function isWindowsStorePythonStub(binPath: string): boolean {
+  return IS_WINDOWS && binPath.toLowerCase().includes('\\microsoft\\windowsapps\\');
 }
 
 function detectGpu(): { available: boolean; name: string | null } {
@@ -118,59 +201,138 @@ function detectGpu(): { available: boolean; name: string | null } {
   }
 }
 
-function resolveSscmaDir(): string {
-  const candidates = [
-    process.env.SSCMA_DIR?.trim(),
-    path.join(process.cwd(), '.tools', 'ModelAssistant'),
-    '/content/ModelAssistant',
-  ].filter((p): p is string => Boolean(p));
+function getSscmaDirCandidates(): string[] {
+  const candidates: string[] = [...normalizeEnvPaths(process.env.SSCMA_DIR)];
+  for (const root of TOOL_SEARCH_ROOTS) {
+    candidates.push(path.join(root, '.tools', 'ModelAssistant'));
+    candidates.push(path.join(root, 'ModelAssistant'));
+  }
+  for (const root of TOOL_SEARCH_ROOTS) {
+    candidates.push(path.resolve(root, '..', 'ModelAssistant'));
+  }
+  candidates.push(path.join(os.homedir(), '.tools', 'ModelAssistant'));
+  candidates.push('/content/ModelAssistant');
+  return [...new Set(candidates)];
+}
 
+function resolveSscmaDir(): string {
+  const candidates = getSscmaDirCandidates();
   for (const candidate of candidates) {
     if (fs.existsSync(path.join(candidate, 'tools', 'train.py'))) {
       return candidate;
     }
   }
-  return candidates[0] || path.join(process.cwd(), '.tools', 'ModelAssistant');
+  return candidates[0] || path.join(APP_ROOT, '.tools', 'ModelAssistant');
+}
+
+function getPythonCandidates(): string[] {
+  const candidates: string[] = [...normalizeEnvPaths(process.env.SSCMA_PYTHON)];
+  for (const root of TOOL_SEARCH_ROOTS) {
+    candidates.push(path.join(root, '.venv-sscma', 'Scripts', 'python.exe'));
+    candidates.push(path.join(root, '.venv-sscma', 'bin', 'python'));
+    candidates.push(path.join(root, '.venv', 'Scripts', 'python.exe'));
+    candidates.push(path.join(root, '.venv', 'bin', 'python'));
+    candidates.push(path.join(root, 'venv', 'Scripts', 'python.exe'));
+    candidates.push(path.join(root, 'venv', 'bin', 'python'));
+  }
+  candidates.push('/opt/sscma-venv/bin/python');
+  return [...new Set(candidates)];
 }
 
 function resolveSscmaPython(): string | null {
-  const candidates = [
-    process.env.SSCMA_PYTHON?.trim(),
-    path.join(process.cwd(), '.venv-sscma', 'Scripts', 'python.exe'),
-    path.join(process.cwd(), '.venv-sscma', 'bin', 'python'),
-    '/opt/sscma-venv/bin/python',
-  ].filter((p): p is string => Boolean(p));
-
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
+  for (const candidate of getPythonCandidates()) {
+    if (fs.existsSync(candidate) && !isWindowsStorePythonStub(candidate)) {
       return candidate;
     }
   }
-  if (commandExists('python3')) return 'python3';
-  if (commandExists('python')) return 'python';
+  for (const cmd of ['python3', 'python']) {
+    for (const match of findCommandPaths(cmd)) {
+      if (isWindowsStorePythonStub(match)) continue;
+      if (fs.existsSync(match)) return match;
+    }
+  }
   return null;
 }
 
-function isVelaAvailable(): boolean {
-  const localCandidates = [
-    path.join(process.cwd(), '.venv-sscma', 'Scripts', 'vela.exe'),
-    path.join(process.cwd(), '.venv-sscma', 'bin', 'vela'),
-    '/opt/sscma-venv/bin/vela',
-    '/usr/local/bin/vela',
-    path.join(os.homedir(), '.local', 'bin', 'vela'),
-  ];
-  const pyBin = resolveSscmaPython();
+function getVelaCandidates(pyBin: string | null): string[] {
+  const candidates: string[] = [...normalizeEnvPaths(process.env.VELA_PATH)];
   if (pyBin && path.isAbsolute(pyBin)) {
-    localCandidates.unshift(path.join(path.dirname(pyBin), IS_WINDOWS ? 'vela.exe' : 'vela'));
+    candidates.push(path.join(path.dirname(pyBin), IS_WINDOWS ? 'vela.exe' : 'vela'));
   }
-  return localCandidates.some((p) => fs.existsSync(p)) || commandExists('vela');
+  for (const root of TOOL_SEARCH_ROOTS) {
+    candidates.push(path.join(root, '.venv-sscma', 'Scripts', 'vela.exe'));
+    candidates.push(path.join(root, '.venv-sscma', 'bin', 'vela'));
+    candidates.push(path.join(root, '.venv', 'Scripts', 'vela.exe'));
+    candidates.push(path.join(root, '.venv', 'bin', 'vela'));
+    candidates.push(path.join(root, 'venv', 'Scripts', 'vela.exe'));
+    candidates.push(path.join(root, 'venv', 'bin', 'vela'));
+  }
+  candidates.push('/opt/sscma-venv/bin/vela');
+  candidates.push('/usr/local/bin/vela');
+  candidates.push(path.join(os.homedir(), '.local', 'bin', 'vela'));
+  return [...new Set(candidates)];
+}
+
+function resolveWorkerScript(): string | null {
+  const candidates = [
+    ...TOOL_SEARCH_ROOTS.map((root) => path.join(root, 'server', 'workers', 'train_sscma.py')),
+    path.join(SERVER_DIR, 'workers', 'train_sscma.py'),
+  ];
+  for (const candidate of [...new Set(candidates)]) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function isVelaAvailable(pyBin: string | null = resolveSscmaPython()): boolean {
+  const localCandidates = getVelaCandidates(pyBin);
+  if (localCandidates.some((p) => fs.existsSync(p)) || commandExists('vela')) {
+    return true;
+  }
+  if (pyBin) {
+    try {
+      execFileSync(pyBin, ['-c', 'import ethosu.vela'], { stdio: 'ignore', timeout: 3000 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function inspectTrainingToolchain(): {
+  pythonBin: string | null;
+  sscmaDir: string;
+  hasSscma: boolean;
+  hasVela: boolean;
+  missing: string[];
+  checkedSscmaDirs: string[];
+  checkedPythonBins: string[];
+} {
+  const pythonBin = resolveSscmaPython();
+  const sscmaDir = resolveSscmaDir();
+  const hasSscma = fs.existsSync(path.join(sscmaDir, 'tools', 'train.py'));
+  const hasVela = isVelaAvailable(pythonBin);
+  const missing: string[] = [];
+  if (!pythonBin) missing.push('Python');
+  if (!hasSscma) missing.push('Seeed-Studio/ModelAssistant (tools/train.py)');
+  if (!hasVela) missing.push('ethos-u-vela');
+  return {
+    pythonBin,
+    sscmaDir,
+    hasSscma,
+    hasVela,
+    missing,
+    checkedSscmaDirs: getSscmaDirCandidates(),
+    checkedPythonBins: getPythonCandidates(),
+  };
 }
 
 function resolveArduinoCli(): string | null {
   const localAppData = process.env.LOCALAPPDATA || '';
   const programFiles = process.env.ProgramFiles || '';
   const candidates = [
-    process.env.ARDUINO_CLI_PATH?.trim(),
+    normalizeEnvPath(process.env.ARDUINO_CLI_PATH),
     programFiles ? path.join(programFiles, 'Arduino CLI', 'arduino-cli.exe') : '',
     localAppData ? path.join(localAppData, 'Programs', 'Arduino CLI', 'arduino-cli.exe') : '',
     localAppData ? path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'arduino-cli.exe') : '',
@@ -203,7 +365,7 @@ function getCapabilities(forceRefresh = false): EnvironmentCapabilities {
     };
   }
 
-  const sscmaDir = resolveSscmaDir();
+  const ml = inspectTrainingToolchain();
   const gpu = detectGpu();
   const value: EnvironmentCapabilities = {
     sqliteConnected: isSqliteConnected(),
@@ -212,8 +374,10 @@ function getCapabilities(forceRefresh = false): EnvironmentCapabilities {
     arduinoCliAvailable: resolveArduinoCli() !== null,
     colabGpuAvailable: gpu.available,
     gpuName: gpu.name,
-    sscmaAvailable: fs.existsSync(path.join(sscmaDir, 'tools', 'train.py')),
-    velaAvailable: isVelaAvailable(),
+    pythonAvailable: ml.pythonBin !== null,
+    sscmaAvailable: ml.hasSscma,
+    velaAvailable: ml.hasVela,
+    hostPlatform: process.platform,
     geminiConfigured: isGeminiConfigured(),
   };
   cachedCapabilities = { expiresAt: now + CAPABILITIES_CACHE_TTL_MS, value };
@@ -1531,20 +1695,40 @@ async function startServer(): Promise<void> {
         const rawImgsDir = path.join(runDir, 'raw_images');
         fs.mkdirSync(rawImgsDir, { recursive: true });
 
-        const sscmaDir = resolveSscmaDir();
-        const hasSscma = fs.existsSync(path.join(sscmaDir, 'tools', 'train.py'));
-        const hasVela = isVelaAvailable();
-        const pythonBin = resolveSscmaPython();
+        const ml = inspectTrainingToolchain();
+        const { sscmaDir, hasSscma, hasVela, pythonBin, missing } = ml;
 
         if (!pythonBin || !hasSscma || !hasVela) {
-          const msg =
-            '[INFO] Colab T4 GPU / Seeed-Studio/ModelAssistant / ethos-u-vela toolchain is not present on this host. ' +
-            'Run setup-windows.ps1 (Windows) or colab_setup.sh (Linux/Colab) to install the training toolchain.';
-          log.warn('Training toolchain missing on host', { jobId, pythonBin, hasSscma, hasVela, sscmaDir });
-          job.logs.push(msg);
+          const setupHint = IS_WINDOWS
+            ? 'Run `powershell -ExecutionPolicy Bypass -File .\\setup-windows.ps1` (without -SkipML and confirm Step 6), or set SSCMA_DIR / SSCMA_PYTHON in .env and restart the server.'
+            : process.platform === 'darwin'
+              ? 'Install Python 3.10–3.12, clone Seeed-Studio/ModelAssistant to .tools/ModelAssistant, install requirements + ethos-u-vela in .venv-sscma (or set SSCMA_DIR / SSCMA_PYTHON in .env), and restart the server.'
+              : 'If running locally on Linux/Colab, run `./colab_setup.sh --setup-only` (or set SSCMA_DIR / SSCMA_PYTHON in .env and restart). If you opened a cloud preview URL, switch to your local server URL (e.g. http://localhost:3000).';
+          const statusLines = [
+            `[INFO] Local training toolchain incomplete on host (${process.platform}). Missing: ${missing.join(', ')}.`,
+            `[INFO] Server roots: cwd=${process.cwd()} | appRoot=${APP_ROOT}`,
+            `[INFO] Python: ${pythonBin ? `OK (${pythonBin})` : 'MISSING (checked SSCMA_PYTHON, .venv-sscma, .venv, venv, PATH)'}`,
+            `[INFO] ModelAssistant: ${hasSscma ? `OK (${sscmaDir})` : `MISSING tools/train.py (checked ${ml.checkedSscmaDirs.join(', ')})`}`,
+            `[INFO] ethos-u-vela: ${hasVela ? 'OK' : 'MISSING (checked .venv-sscma, .venv, venv, PATH, python -c "import ethosu.vela")'}`,
+            `[INFO] Next step: ${setupHint}`,
+          ];
+          log.warn('Training toolchain missing on host', {
+            jobId,
+            platform: process.platform,
+            cwd: process.cwd(),
+            appRoot: APP_ROOT,
+            pythonBin,
+            hasSscma,
+            hasVela,
+            sscmaDir,
+            missing,
+          });
+          job.logs.push(...statusLines);
           job.status = 'failed';
           await updateTrainingJob(jobId, { status: 'failed', logs: job.logs });
-          broadcastSse(channel, 'log', { line: msg, level: 'error' });
+          for (const line of statusLines) {
+            broadcastSse(channel, 'log', { line, level: 'error' });
+          }
           broadcastSse(channel, 'done', { status: 'failed', jobId });
           return;
         }
@@ -1581,7 +1765,17 @@ async function startServer(): Promise<void> {
           'utf8',
         );
 
-        const workerScript = path.resolve(process.cwd(), 'server', 'workers', 'train_sscma.py');
+        const workerScript = resolveWorkerScript();
+        if (!workerScript) {
+          const msg = `[ERROR] Training worker script server/workers/train_sscma.py not found (cwd=${process.cwd()}, appRoot=${APP_ROOT}).`;
+          log.error('Training worker script missing', { jobId, cwd: process.cwd(), appRoot: APP_ROOT });
+          job.logs.push(msg);
+          job.status = 'failed';
+          await updateTrainingJob(jobId, { status: 'failed', logs: job.logs });
+          broadcastSse(channel, 'log', { line: msg, level: 'error' });
+          broadcastSse(channel, 'done', { status: 'failed', jobId });
+          return;
+        }
         const workerArgs = [
           workerScript,
           '--manifest',
@@ -1947,10 +2141,20 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
+    const distCandidates = [
+      ...normalizeEnvPaths(process.env.FRONTEND_DIST_DIR),
+      path.resolve(process.cwd(), 'dist'),
+      path.join(APP_ROOT, 'dist'),
+      path.join(APP_ROOT, 'native', 'dist'),
+    ];
+    const distDir =
+      distCandidates.find((d) => fs.existsSync(path.join(d, 'index.html'))) ||
+      path.join(APP_ROOT, 'dist');
     const indexHtml = path.join(distDir, 'index.html');
     if (!fs.existsSync(indexHtml)) {
-      log.warn('dist/index.html is missing. Run "npm run build" before starting in production mode.');
+      log.warn('Frontend dist/index.html is missing. Run "npm run build" before starting in production mode.', {
+        checked: distCandidates,
+      });
     }
     app.use(
       express.static(distDir, {
@@ -1982,6 +2186,8 @@ async function startServer(): Promise<void> {
       platform: process.platform,
       node: process.version,
       env: process.env.NODE_ENV || 'development',
+      cwd: process.cwd(),
+      appRoot: APP_ROOT,
       bootDurationMs: Date.now() - bootStartMs,
       logDir: getLogDirectory(),
       capabilities: caps,

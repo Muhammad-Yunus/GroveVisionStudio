@@ -654,16 +654,47 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
             Train ML (Seeed-Studio/ModelAssistant & Ethos-U55 Vela)
           </h2>
           <div className="flex items-center gap-2 text-[11px] font-medium">
-            <span
-              className={`inline-block w-2 h-2 rounded-full ${
-                capabilities?.colabGpuAvailable ? 'bg-[#107C10]' : 'bg-[#0078D4]'
-              }`}
-            />
-            <span className="text-[#323130]">
-              {capabilities?.colabGpuAvailable
-                ? `Colab Connected (${capabilities.gpuName || 'T4 GPU'})`
-                : 'Colab T4 Runtime Target (Himax HX6538)'}
-            </span>
+            {(() => {
+              const pythonOk = capabilities?.pythonAvailable !== false;
+              const mlReady = Boolean(
+                pythonOk && capabilities?.sscmaAvailable && capabilities?.velaAvailable,
+              );
+              const missing: string[] = [];
+              if (capabilities) {
+                if (capabilities.pythonAvailable === false) missing.push('Python');
+                if (!capabilities.sscmaAvailable) missing.push('ModelAssistant');
+                if (!capabilities.velaAvailable) missing.push('ethos-u-vela');
+              }
+              return (
+                <>
+                  <span
+                    className={`inline-block w-2 h-2 rounded-full ${
+                      mlReady
+                        ? 'bg-[#107C10]'
+                        : capabilities?.colabGpuAvailable
+                          ? 'bg-[#CA5010]'
+                          : 'bg-[#0078D4]'
+                    }`}
+                  />
+                  <span
+                    className="text-[#323130]"
+                    title={
+                      missing.length > 0
+                        ? `Missing on server host (${capabilities?.hostPlatform || 'unknown'}): ${missing.join(', ')}`
+                        : 'Training toolchain detected on server host'
+                    }
+                  >
+                    {mlReady
+                      ? `Training Ready (${capabilities?.gpuName || 'CPU Mode'})`
+                      : capabilities?.colabGpuAvailable
+                        ? `GPU Detected (${capabilities.gpuName || 'CUDA'}) · Missing: ${missing.join(', ')}`
+                        : missing.length > 0
+                          ? `Toolchain Missing: ${missing.join(', ')}`
+                          : 'Checking Training Toolchain…'}
+                  </span>
+                </>
+              );
+            })()}
           </div>
         </div>
 
@@ -1056,7 +1087,7 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                     ? 'Annotate at least 1 sample in Step 1 first'
                     : isTrainingActive
                       ? 'Training job is currently running'
-                      : 'Run ModelAssistant training on Colab T4 GPU'
+                      : 'Run ModelAssistant training on the connected server host (local GPU/CPU or Colab)'
                 }
                 className="flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
               >
@@ -1073,6 +1104,33 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                 )}
               </button>
             </div>
+
+            {capabilities &&
+              (capabilities.pythonAvailable === false ||
+                !capabilities.sscmaAvailable ||
+                !capabilities.velaAvailable) && (
+                <div className="px-3 py-2 rounded border border-[#F7E08A] bg-[#FFF4CE] text-[11px] text-[#7A5300]">
+                  <span className="font-semibold">
+                    Training toolchain not complete on host ({capabilities.hostPlatform || 'unknown'}):
+                  </span>{' '}
+                  {[
+                    capabilities.pythonAvailable === false ? 'Python' : null,
+                    !capabilities.sscmaAvailable ? 'Seeed-Studio/ModelAssistant' : null,
+                    !capabilities.velaAvailable ? 'ethos-u-vela' : null,
+                  ]
+                    .filter(Boolean)
+                    .join(', ')}
+                  . Run{' '}
+                  <span className="font-mono-tabular">
+                    {capabilities.hostPlatform === 'win32'
+                      ? '.\\setup-windows.ps1'
+                      : './colab_setup.sh --setup-only'}
+                  </span>{' '}
+                  or configure <span className="font-mono-tabular">SSCMA_DIR</span> /{' '}
+                  <span className="font-mono-tabular">SSCMA_PYTHON</span> in{' '}
+                  <span className="font-mono-tabular">.env</span> and restart the server.
+                </div>
+              )}
 
             {annotatedSamplesCount === 0 && (
               <div className="px-3 py-2 rounded border border-[#F7E08A] bg-[#FFF4CE] text-[11px] text-[#7A5300]">
