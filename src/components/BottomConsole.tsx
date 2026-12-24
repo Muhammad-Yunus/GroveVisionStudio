@@ -242,17 +242,17 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
           {/* SSCMA AT Command Input Bar */}
           <form
             onSubmit={handleSubmit}
-            className="flex items-center gap-2 px-3 py-1.5 border-t border-[#E1DFDD] bg-[#FAF9F8] shrink-0"
+            className="flex items-center gap-2 px-3 py-2 border-t border-[#E1DFDD] bg-[#FAF9F8] shrink-0 min-w-0 overflow-hidden"
           >
             <input
               type="text"
               value={commandInput}
               onChange={(e) => setCommandInput(e.target.value)}
-              placeholder="Send AT Command (e.g. AT+INVOKE=-1,0,0 stream, AT+INVOKE=1,0,0 1 frame, AT+TSCORE=65)..."
-              className="flex-1 px-2.5 py-1 rounded border border-[#D2D0CE] bg-white text-[12px] font-mono-tabular focus:outline-none focus:border-[#0078D4]"
+              placeholder="Send AT Command (e.g. AT+INVOKE=-1,0,0)..."
+              className="w-[180px] sm:w-[220px] xl:w-[240px] h-7 shrink-0 px-2.5 rounded border border-[#D2D0CE] bg-white text-[12px] font-mono-tabular focus:outline-none focus:border-[#0078D4]"
             />
 
-            <div className="hidden xl:flex items-center gap-1">
+            <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto thin-x-scrollbar pb-[2px] -mb-[5px]">
               {[
                 { cmd: 'AT+ID?', tip: 'Query device ID' },
                 { cmd: 'AT+MODEL?', tip: 'Query active model' },
@@ -268,31 +268,33 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
                   title={tip}
                   disabled={!groveConnected}
                   onClick={() => onSendAtCommand(presetCmd, lineEnding)}
-                  className="px-2 py-1 rounded border border-[#E1DFDD] bg-white hover:border-[#0078D4] text-[10px] font-mono-tabular text-[#323130] disabled:opacity-45 whitespace-nowrap"
+                  className="h-7 shrink-0 inline-flex items-center px-2 rounded border border-[#E1DFDD] bg-white hover:border-[#0078D4] text-[10px] font-mono-tabular text-[#323130] disabled:opacity-45 whitespace-nowrap"
                 >
                   {presetCmd}
                 </button>
               ))}
             </div>
 
-            <select
-              value={lineEnding}
-              onChange={(e) => setLineEnding(e.target.value as LineEnding)}
-              className="px-2 py-1 rounded border border-[#D2D0CE] bg-white text-[11px] text-[#323130]"
-            >
-              <option value="nlcr">NL & CR</option>
-              <option value="nl">Newline</option>
-              <option value="cr">CR</option>
-              <option value="none">No line ending</option>
-            </select>
+            <div className="flex items-center gap-1.5 shrink-0 pl-2 border-l border-[#E1DFDD] bg-[#FAF9F8]">
+              <select
+                value={lineEnding}
+                onChange={(e) => setLineEnding(e.target.value as LineEnding)}
+                className="h-7 px-2 rounded border border-[#D2D0CE] bg-white text-[11px] text-[#323130] whitespace-nowrap"
+              >
+                <option value="nlcr">NL & CR</option>
+                <option value="nl">Newline</option>
+                <option value="cr">CR</option>
+                <option value="none">No line ending</option>
+              </select>
 
-            <button
-              type="submit"
-              className="flex items-center gap-1.5 px-3 py-1 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium whitespace-nowrap"
-            >
-              <Send className="w-3 h-3" />
-              <span>Send</span>
-            </button>
+              <button
+                type="submit"
+                className="h-7 flex items-center gap-1.5 px-3 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium whitespace-nowrap"
+              >
+                <Send className="w-3 h-3" />
+                <span>Send</span>
+              </button>
+            </div>
           </form>
         </>
       )}

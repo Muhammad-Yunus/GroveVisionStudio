@@ -72,6 +72,7 @@ import type {
   DatasetRecord,
   DeviceModelInfo,
   EnvironmentCapabilities,
+  ActiveModelWorkspaceRef,
   FirmwareBuildRecord,
   GraphActionProposal,
   HardwareConfig,
@@ -192,6 +193,28 @@ export default function App() {
   });
   const [trainingJobs, setTrainingJobs] = useState<TrainingJobRecord[]>([]);
   const [activeTrainingJob, setActiveTrainingJob] = useState<TrainingJobRecord | null>(null);
+  const [activeModelWorkspace, setActiveModelWorkspace] = useState<ActiveModelWorkspaceRef | null>(
+    () => {
+      try {
+        const raw = localStorage.getItem('grove_active_model_workspace');
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as Partial<ActiveModelWorkspaceRef>;
+        if (parsed && parsed.taskType && parsed.projectSlug && parsed.projectName) {
+          return {
+            taskType: parsed.taskType,
+            projectSlug: parsed.projectSlug,
+            projectName: parsed.projectName,
+            relativePath:
+              parsed.relativePath || `workspace_models/${parsed.taskType}/${parsed.projectSlug}`,
+            updatedAt: parsed.updatedAt || new Date().toISOString(),
+          };
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+  );
   const [isSubmittingTraining, setIsSubmittingTraining] = useState(false);
   const isSubmittingTrainingRef = useRef(false);
 
@@ -2222,10 +2245,10 @@ export default function App() {
         <div className="flex items-center p-0.5 rounded bg-[#005A9E]/75 border border-white/20 shrink-0">
           {(
             [
-              { id: 'node-graph', label: 'Node Graph', icon: <GitBranch className="w-3.5 h-3.5" /> },
+              { id: 'node-graph', label: 'Node', icon: <GitBranch className="w-3.5 h-3.5" /> },
               { id: 'split', label: 'Split', icon: <Columns2 className="w-3.5 h-3.5" /> },
               { id: 'code', label: 'Code', icon: <Code2 className="w-3.5 h-3.5" /> },
-              { id: 'train-ml', label: 'Train ML', icon: <BrainCircuit className="w-3.5 h-3.5" /> },
+              { id: 'train-ml', label: 'Models', icon: <BrainCircuit className="w-3.5 h-3.5" /> },
             ] as const
           ).map((tab) => {
             const active = mode === tab.id;
@@ -2299,7 +2322,7 @@ export default function App() {
             className="relative flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
           >
             <Save className="w-3.5 h-3.5 text-white" />
-            <span className="hidden sm:inline">{savingProject ? 'Saving...' : 'Save Project'}</span>
+            <span>{savingProject ? 'Saving...' : 'Save'}</span>
             {hasUnsavedChanges && !savingProject && (
               <span className="w-1.5 h-1.5 rounded-full bg-[#FFE599] shrink-0" />
             )}
@@ -2309,29 +2332,31 @@ export default function App() {
             type="button"
             onClick={() => setHistoryModalOpen(true)}
             title="Version History & JSON Backup"
-            className="flex items-center gap-1.5 px-2 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
           >
             <History className="w-3.5 h-3.5 text-white" />
-            <span className="hidden lg:inline">History</span>
+            <span>History</span>
           </button>
 
           <button
             type="button"
             onClick={() => setAiDrawerOpen(true)}
+            title="AI Assistant"
             className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
           >
             <Sparkles className="w-3.5 h-3.5 text-[#FFE599]" />
-            <span className="hidden md:inline">AI Assistant</span>
+            <span>AI</span>
           </button>
 
           <button
             type="button"
             disabled={isCompiling || isFlashingXiao}
             onClick={() => void handleDeployAndFlash()}
+            title="Deploy & Flash"
             className="flex items-center gap-1.5 px-3 py-1 rounded bg-white hover:bg-[#EFF6FC] active:bg-[#DEECF9] text-[#005A9E] text-[12px] font-semibold disabled:opacity-60 whitespace-nowrap shadow-xs"
           >
             <Rocket className="w-3.5 h-3.5" />
-            <span>{isCompiling ? 'Compiling...' : isFlashingXiao ? 'Flashing...' : 'Deploy & Flash'}</span>
+            <span>{isCompiling ? 'Compiling...' : isFlashingXiao ? 'Flashing...' : 'Deploy'}</span>
           </button>
 
           <button
@@ -2447,6 +2472,55 @@ export default function App() {
                 onSelectJob={setActiveTrainingJob}
                 onStartTraining={handleStartTraining}
                 onFlashVelaModel={handleFlashVelaModel}
+                activeModelWorkspace={activeModelWorkspace}
+                onSavedModelWorkspace={(ws, warns) => {
+                  setActiveModelWorkspace(ws);
+                  try {
+                    localStorage.setItem('grove_active_model_workspace', JSON.stringify(ws));
+                  } catch {
+                    // ignore storage quota errors
+                  }
+                  appendLog(
+                    'training',
+                    `Saved model project to ${ws.relativePath}/${warns.length > 0 ? ` (${warns.length} warning(s))` : ''}`,
+                    warns.length > 0 ? 'warn' : 'success',
+                  );
+                }}
+                onLoadedModelWorkspace={({ workspace, dataset: nextDs, jobs: nextJobs, warnings }) => {
+                  setActiveModelWorkspace(workspace);
+                  try {
+                    localStorage.setItem('grove_active_model_workspace', JSON.stringify(workspace));
+                  } catch {
+                    // ignore storage quota errors
+                  }
+                  setDataset(nextDs);
+                  setTrainingJobs(nextJobs);
+                  setActiveTrainingJob(nextJobs[0] ?? null);
+                  appendLog(
+                    'training',
+                    `Loaded model project ${workspace.relativePath} (${nextDs.samples?.length ?? 0} images, ${nextJobs.length} run(s)). Flow Canvas project unchanged.`,
+                    warnings.length > 0 ? 'warn' : 'success',
+                  );
+                  for (const w of warnings) {
+                    appendLog('training', `[Workspace Warning] ${w}`, 'warn');
+                  }
+                }}
+                onCreatedBlankModelWorkspace={(blankDs) => {
+                  setActiveModelWorkspace(null);
+                  try {
+                    localStorage.removeItem('grove_active_model_workspace');
+                  } catch {
+                    // ignore
+                  }
+                  setDataset(blankDs);
+                  setTrainingJobs([]);
+                  setActiveTrainingJob(null);
+                  appendLog(
+                    'training',
+                    `Started blank model dataset "${blankDs.name}". Saved workspace_models/ folders and Flow Canvas project unchanged.`,
+                    'info',
+                  );
+                }}
               />
             )}
           </div>

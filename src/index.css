@@ -108,3 +108,24 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #A19F9D;
 }
+
+/* Ultra-thin inline horizontal scrollbar (no arrow buttons) */
+.thin-x-scrollbar::-webkit-scrollbar {
+  height: 3px;
+}
+.thin-x-scrollbar::-webkit-scrollbar-track {
+  background: #EDEBE9;
+  border-radius: 9999px;
+}
+.thin-x-scrollbar::-webkit-scrollbar-thumb {
+  background: #C8C6C4;
+  border-radius: 9999px;
+}
+.thin-x-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #8A8886;
+}
+.thin-x-scrollbar::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}

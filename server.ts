@@ -33,11 +33,23 @@ import {
   updateTrainingJob,
   getTrainingJob,
   listTrainingJobsByProject,
+  replaceProjectMlState,
   createFirmwareBuild,
   updateFirmwareBuild,
   getFirmwareBuild,
   listFirmwareBuildsByProject,
 } from './server/db.ts';
+import {
+  initModelWorkspaces,
+  getWorkspaceModelsRootDisplay,
+  listModelWorkspaces,
+  saveModelWorkspace,
+  readModelWorkspace,
+  deleteModelWorkspace,
+  readContainedWorkspaceFile,
+  slugifyWorkspaceSegment,
+  DEFAULT_HYPERPARAMS,
+} from './server/modelWorkspaces.ts';
 import {
   initStorage,
   isStorageReady,
@@ -62,6 +74,8 @@ import type {
   ProjectRecord,
   TrainingHyperparams,
   TrainingJobRecord,
+  DatasetRecord,
+  DatasetSampleRecord,
   YoloBox,
 } from './src/types/studio.ts';
 
@@ -465,6 +479,7 @@ async function startServer(): Promise<void> {
   const bootStartMs = Date.now();
   await initDatabase();
   const storageInfo = await initStorage();
+  initModelWorkspaces(APP_ROOT);
   if (storageInfo.storageReady) {
     try {
       const existingProjects = await listProjects();
@@ -2039,6 +2054,313 @@ async function startServer(): Promise<void> {
       res.json({ job });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Separate Model Training Workspaces (workspace_models/<task_type>/<project_slug>/)
+  app.get('/api/model-workspaces', (_req, res) => {
+    const requestId = getRequestId(res);
+    try {
+      const workspaces = listModelWorkspaces();
+      res.json({
+        rootPath: getWorkspaceModelsRootDisplay(),
+        workspaces,
+        requestId,
+      });
+    } catch (err) {
+      log.error('Failed to list model workspaces', { requestId, error: err });
+      res.status(500).json({ error: (err as Error).message, requestId });
+    }
+  });
+
+  app.post('/api/model-workspaces/save', async (req, res) => {
+    const requestId = getRequestId(res);
+    try {
+      const body = (req.body ?? {}) as {
+        projectId?: string;
+        taskType?: string;
+        projectName?: string;
+        projectSlug?: string;
+        description?: string;
+        modelArch?: TrainingJobRecord['modelArch'];
+        hyperparams?: TrainingHyperparams;
+      };
+      const projectId = assertSafeId(String(body.projectId || 'proj_grove_vision_default'), 'project id');
+      const projectName = String(body.projectName || '').trim();
+      if (!projectName) {
+        res.status(400).json({ error: 'Model project name is required.', requestId });
+        return;
+      }
+
+      const existingJobs = await listTrainingJobsByProject(projectId);
+      const hasActiveJob = existingJobs.some(
+        (j) => j.status === 'queued' || j.status === 'running' || j.status === 'compiling_vela',
+      );
+      if (hasActiveJob) {
+        res.status(409).json({
+          error: 'Wait for the active training job to finish before saving the model workspace.',
+          requestId,
+        });
+        return;
+      }
+
+      const datasets = await listDatasetsByProject(projectId);
+      const activeDataset: DatasetRecord = datasets[0] ?? {
+        id: `ds_${crypto.randomBytes(6).toString('hex')}`,
+        projectId,
+        name: projectName,
+        classNames: ['Object'],
+        createdAt: new Date().toISOString(),
+        samples: [],
+      };
+
+      const modelArch: TrainingJobRecord['modelArch'] =
+        body.modelArch === 'swift_yolo_240' || body.modelArch === 'fomo_mobilenetv2'
+          ? body.modelArch
+          : 'swift_yolo_tiny';
+
+      const result = await saveModelWorkspace({
+        taskType: String(body.taskType || 'object_detections'),
+        projectName,
+        projectSlug: body.projectSlug,
+        description: body.description,
+        modelArch,
+        hyperparams: body.hyperparams ?? DEFAULT_HYPERPARAMS,
+        dataset: activeDataset,
+        jobs: existingJobs,
+        readStorageObject: getObject,
+      });
+
+      res.json({
+        workspace: result.workspace,
+        warnings: result.warnings,
+        rootPath: getWorkspaceModelsRootDisplay(),
+        requestId,
+      });
+    } catch (err) {
+      log.error('Failed to save model workspace', { requestId, error: err });
+      res.status(400).json({ error: (err as Error).message, requestId });
+    }
+  });
+
+  app.post('/api/model-workspaces/load', async (req, res) => {
+    const requestId = getRequestId(res);
+    try {
+      const body = (req.body ?? {}) as {
+        projectId?: string;
+        taskType?: string;
+        projectSlug?: string;
+      };
+      const projectId = assertSafeId(String(body.projectId || 'proj_grove_vision_default'), 'project id');
+      const taskType = String(body.taskType || '').trim();
+      const projectSlug = String(body.projectSlug || '').trim();
+      if (!taskType || !projectSlug) {
+        res.status(400).json({ error: 'taskType and projectSlug are required.', requestId });
+        return;
+      }
+
+      const existingJobs = await listTrainingJobsByProject(projectId);
+      const hasActiveJob = existingJobs.some(
+        (j) => j.status === 'queued' || j.status === 'running' || j.status === 'compiling_vela',
+      );
+      if (hasActiveJob) {
+        res.status(409).json({
+          error: 'Wait for the active training job to finish before switching model workspaces.',
+          requestId,
+        });
+        return;
+      }
+
+      const loaded = readModelWorkspace(taskType, projectSlug);
+      const warnings = [...loaded.warnings];
+      const nextDatasetId = `ds_${crypto.randomBytes(6).toString('hex')}`;
+      const nowIso = new Date().toISOString();
+
+      // Stage new images into active storage first so failures never corrupt existing SQLite state
+      const stagedSamples: DatasetSampleRecord[] = [];
+      for (const s of loaded.dataset.samples) {
+        const imgBuf = readContainedWorkspaceFile(loaded.projectDir, 'dataset', 'images', path.basename(s.imageFile));
+        if (!imgBuf) {
+          warnings.push(`Missing saved image "${s.imageFile}" (skipped on load).`);
+          continue;
+        }
+        const safeSampleId = SAFE_ID_RE.test(s.id) ? s.id : `smp_${crypto.randomBytes(6).toString('hex')}`;
+        const safeOrigName = path.basename(s.filename || s.imageFile).replace(/[^a-zA-Z0-9._-]/g, '_') || 'sample.jpg';
+        const imageKey = `${projectId}/datasets/${nextDatasetId}/${safeSampleId}_${safeOrigName}`;
+        const ext = path.extname(safeOrigName).toLowerCase();
+        const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+        await putObject(imageKey, imgBuf, mime);
+
+        // Ensure sample id won't collide across repeated reloads if already used elsewhere
+        const uniqueSampleId = `smp_${crypto.randomBytes(6).toString('hex')}`;
+        stagedSamples.push({
+          id: uniqueSampleId,
+          datasetId: nextDatasetId,
+          projectId,
+          filename: s.filename || safeOrigName,
+          imageKey,
+          imageUrl: `/api/storage/object?key=${encodeURIComponent(imageKey)}`,
+          width: s.width || 240,
+          height: s.height || 240,
+          split: s.split === 'val' ? 'val' : 'train',
+          yoloAnnotations: Array.isArray(s.yoloAnnotations) ? s.yoloAnnotations : [],
+          createdAt: s.createdAt || nowIso,
+        });
+      }
+
+      const stagedJobs: TrainingJobRecord[] = [];
+      for (const j of loaded.jobs) {
+        const nextJobId = `job_${crypto.randomBytes(6).toString('hex')}`;
+        let tfliteVelaKey: string | null = null;
+        if (j.modelFile) {
+          const modelBuf = readContainedWorkspaceFile(loaded.projectDir, 'models', path.basename(j.modelFile));
+          if (modelBuf) {
+            const safeModelFile = path.basename(j.modelFile).replace(/[^a-zA-Z0-9._-]/g, '_') || 'model_int8_vela.tflite';
+            tfliteVelaKey = `${projectId}/models/${nextJobId}/${safeModelFile}`;
+            await putObject(tfliteVelaKey, modelBuf, 'application/octet-stream');
+          } else {
+            warnings.push(`Saved model binary "${j.modelFile}" not found (metadata loaded).`);
+          }
+        }
+        stagedJobs.push({
+          id: nextJobId,
+          projectId,
+          datasetId: nextDatasetId,
+          modelArch: j.modelArch,
+          hyperparams: j.hyperparams,
+          status: j.status,
+          currentEpoch: j.currentEpoch,
+          metrics: j.metrics,
+          tfliteVelaKey,
+          classNames: j.classNames,
+          logs: loaded.jobLogs[j.id] ?? [],
+          createdAt: j.createdAt || nowIso,
+          updatedAt: j.updatedAt || nowIso,
+        });
+      }
+
+      const nextDataset: DatasetRecord = {
+        id: nextDatasetId,
+        projectId,
+        name: loaded.dataset.name || loaded.manifest.projectName,
+        classNames:
+          loaded.dataset.classNames.length > 0
+            ? [...loaded.dataset.classNames]
+            : ['Object'],
+        createdAt: loaded.dataset.createdAt || nowIso,
+        samples: stagedSamples,
+      };
+
+      const { previousImageKeys, previousModelKeys } = await replaceProjectMlState(
+        projectId,
+        nextDataset,
+        stagedSamples,
+        stagedJobs,
+      );
+
+      syncDatasetManifest(nextDataset);
+      for (const job of stagedJobs) {
+        syncTrainingJobFiles(job);
+      }
+
+      // Best-effort cleanup of superseded sample/model files
+      for (const oldKey of [...previousImageKeys, ...previousModelKeys]) {
+        await deleteObject(oldKey).catch(() => {});
+      }
+
+      res.json({
+        workspace: {
+          taskType: loaded.manifest.taskType,
+          projectSlug: loaded.manifest.projectSlug,
+          projectName: loaded.manifest.projectName,
+          relativePath: `workspace_models/${loaded.manifest.taskType}/${loaded.manifest.projectSlug}`,
+          updatedAt: loaded.manifest.updatedAt,
+        },
+        dataset: nextDataset,
+        jobs: stagedJobs,
+        modelArch: loaded.config.modelArch,
+        hyperparams: loaded.config.hyperparams,
+        warnings,
+        requestId,
+      });
+    } catch (err) {
+      log.error('Failed to load model workspace', { requestId, error: err });
+      const msg = (err as Error).message || 'Failed to load model workspace';
+      res.status(msg.includes('does not exist') ? 404 : 400).json({ error: msg, requestId });
+    }
+  });
+
+  app.post('/api/model-workspaces/new', async (req, res) => {
+    const requestId = getRequestId(res);
+    try {
+      const body = (req.body ?? {}) as {
+        projectId?: string;
+        datasetName?: string;
+        classNames?: string[];
+      };
+      const projectId = assertSafeId(String(body.projectId || 'proj_grove_vision_default'), 'project id');
+      const existingJobs = await listTrainingJobsByProject(projectId);
+      const hasActiveJob = existingJobs.some(
+        (j) => j.status === 'queued' || j.status === 'running' || j.status === 'compiling_vela',
+      );
+      if (hasActiveJob) {
+        res.status(409).json({
+          error: 'Wait for the active training job to finish before creating a new blank model project.',
+          requestId,
+        });
+        return;
+      }
+
+      const rawClasses = Array.isArray(body.classNames)
+        ? body.classNames.map((c) => String(c).trim()).filter(Boolean)
+        : [];
+      const classNames = rawClasses.length > 0 ? [...new Set(rawClasses)] : ['Object'];
+      const nextDatasetId = `ds_${crypto.randomBytes(6).toString('hex')}`;
+      const nextDataset: DatasetRecord = {
+        id: nextDatasetId,
+        projectId,
+        name: String(body.datasetName || 'Untitled Model Dataset').trim().slice(0, 100),
+        classNames,
+        createdAt: new Date().toISOString(),
+        samples: [],
+      };
+
+      const { previousImageKeys, previousModelKeys } = await replaceProjectMlState(
+        projectId,
+        nextDataset,
+        [],
+        [],
+      );
+      syncDatasetManifest(nextDataset);
+      for (const oldKey of [...previousImageKeys, ...previousModelKeys]) {
+        await deleteObject(oldKey).catch(() => {});
+      }
+
+      res.json({ dataset: nextDataset, jobs: [], requestId });
+    } catch (err) {
+      log.error('Failed to reset active ML workspace', { requestId, error: err });
+      res.status(400).json({ error: (err as Error).message, requestId });
+    }
+  });
+
+  app.delete('/api/model-workspaces/:taskType/:projectSlug', (req, res) => {
+    const requestId = getRequestId(res);
+    try {
+      const taskType = slugifyWorkspaceSegment(req.params.taskType, '');
+      const projectSlug = slugifyWorkspaceSegment(req.params.projectSlug, '');
+      if (!taskType || !projectSlug) {
+        res.status(400).json({ error: 'Invalid taskType or projectSlug.', requestId });
+        return;
+      }
+      const deleted = deleteModelWorkspace(taskType, projectSlug);
+      if (!deleted) {
+        res.status(404).json({ error: 'Model workspace not found.', requestId });
+        return;
+      }
+      res.json({ ok: true, deleted: true, requestId });
+    } catch (err) {
+      log.error('Failed to delete model workspace', { requestId, error: err });
+      res.status(400).json({ error: (err as Error).message, requestId });
     }
   });
 

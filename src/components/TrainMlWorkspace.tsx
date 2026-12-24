@@ -15,8 +15,11 @@ import {
   ChevronRight,
   Loader2,
   FolderArchive,
+  Save,
+  FolderOpen,
 } from 'lucide-react';
 import type {
+  ActiveModelWorkspaceRef,
   DatasetRecord,
   DatasetSampleRecord,
   EnvironmentCapabilities,
@@ -24,6 +27,7 @@ import type {
   TrainingJobRecord,
   YoloBox,
 } from '../types/studio';
+import { ModelWorkspaceModal } from './ModelWorkspaceModal';
 import { DEFAULT_WE2_MODEL_ADDRESS, formatHexAddress } from '../hardware/xmodemFlasher';
 import { parseDatasetArchive } from '../utils/datasetImport';
 
@@ -52,6 +56,15 @@ interface TrainMlWorkspaceProps {
     modelName?: string;
     classNames?: string[];
   }) => Promise<void>;
+  activeModelWorkspace?: ActiveModelWorkspaceRef | null;
+  onSavedModelWorkspace?: (workspace: ActiveModelWorkspaceRef, warnings: string[]) => void;
+  onLoadedModelWorkspace?: (payload: {
+    workspace: ActiveModelWorkspaceRef;
+    dataset: DatasetRecord;
+    jobs: TrainingJobRecord[];
+    warnings: string[];
+  }) => void;
+  onCreatedBlankModelWorkspace?: (dataset: DatasetRecord) => void;
 }
 
 const WE2_FLASH_SLOTS = [
@@ -110,6 +123,10 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
   onSelectJob,
   onStartTraining,
   onFlashVelaModel,
+  activeModelWorkspace = null,
+  onSavedModelWorkspace,
+  onLoadedModelWorkspace,
+  onCreatedBlankModelWorkspace,
 }) => {
   const isTrainingActive =
     isSubmittingTraining ||
@@ -148,6 +165,10 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
   const [deletingClassIdx, setDeletingClassIdx] = useState<number | null>(null);
   const [isDownloadingDataset, setIsDownloadingDataset] = useState(false);
   const [flashAddress, setFlashAddress] = useState<number>(DEFAULT_WE2_MODEL_ADDRESS);
+  const [workspaceModal, setWorkspaceModal] = useState<{
+    open: boolean;
+    tab: 'save' | 'load';
+  }>({ open: false, tab: 'load' });
   const [uploadProgress, setUploadProgress] = useState<{
     active: boolean;
     phase: 'parsing' | 'uploading';
@@ -695,6 +716,46 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                 </>
               );
             })()}
+          </div>
+        </div>
+
+        {/* Separate Model Project Workspace Bar (workspace_models/<task_type>/<project_name>/) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 px-2.5 py-2 rounded bg-white border border-[#E1DFDD] text-[11px]">
+          <div className="flex items-center gap-2 min-w-0">
+            <FolderOpen className="w-3.5 h-3.5 text-[#0078D4] shrink-0" />
+            <span className="text-[#605E5C] shrink-0">Model Project:</span>
+            {activeModelWorkspace ? (
+              <span
+                className="font-mono-tabular font-medium text-[#005A9E] truncate"
+                title={`Stored separately in ${activeModelWorkspace.relativePath}/`}
+              >
+                {activeModelWorkspace.taskType}/{activeModelWorkspace.projectSlug}
+              </span>
+            ) : (
+              <span className="text-[#605E5C] italic truncate">
+                Unsaved (separate from XIAO Flow Canvas)
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={isTrainingActive}
+              onClick={() => setWorkspaceModal({ open: true, tab: 'load' })}
+              className="flex items-center gap-1 px-2.5 py-1 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[#201F1E] font-medium disabled:opacity-50"
+            >
+              <FolderOpen className="w-3 h-3" />
+              <span>Switch / Load</span>
+            </button>
+            <button
+              type="button"
+              disabled={isTrainingActive}
+              onClick={() => setWorkspaceModal({ open: true, tab: 'save' })}
+              className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white font-medium disabled:opacity-50"
+            >
+              <Save className="w-3 h-3" />
+              <span>Save Model</span>
+            </button>
           </div>
         </div>
 
@@ -1785,6 +1846,41 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
           </div>
         </div>
       )}
+
+      <ModelWorkspaceModal
+        open={workspaceModal.open}
+        initialTab={workspaceModal.tab}
+        projectId={projectId}
+        activeWorkspace={activeModelWorkspace}
+        dataset={dataset}
+        trainingJobs={trainingJobs}
+        modelArch={modelArch}
+        hyperparams={hyperparams}
+        isTrainingActive={isTrainingActive}
+        onClose={() => setWorkspaceModal((prev) => ({ ...prev, open: false }))}
+        onSaved={(ws, warns) => {
+          onSavedModelWorkspace?.(ws, warns);
+        }}
+        onLoaded={(payload) => {
+          setModelArch(payload.modelArch);
+          setHyperparams(payload.hyperparams);
+          setAnnotatingSample(null);
+          setDraftBoxes([]);
+          setStep(1);
+          onLoadedModelWorkspace?.({
+            workspace: payload.workspace,
+            dataset: payload.dataset,
+            jobs: payload.jobs,
+            warnings: payload.warnings,
+          });
+        }}
+        onCreatedBlank={(blankDataset) => {
+          setAnnotatingSample(null);
+          setDraftBoxes([]);
+          setStep(1);
+          onCreatedBlankModelWorkspace?.(blankDataset);
+        }}
+      />
     </div>
   );
 };

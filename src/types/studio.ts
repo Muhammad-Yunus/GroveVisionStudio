@@ -254,6 +254,40 @@ export interface TrainingJobRecord {
   updatedAt: string;
 }
 
+export type VisionTaskType =
+  | 'object_detections'
+  | 'fomo_centroid'
+  | 'image_classification'
+  | 'pose_estimation'
+  | 'custom';
+
+export interface ModelWorkspaceSummary {
+  taskType: VisionTaskType;
+  projectSlug: string;
+  projectName: string;
+  description: string;
+  relativePath: string;
+  modelArch: TrainingJobRecord['modelArch'];
+  classNames: string[];
+  sampleCount: number;
+  annotatedCount: number;
+  boxCount: number;
+  jobCount: number;
+  modelFileCount: number;
+  bestMap50: number;
+  latestLoss: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ActiveModelWorkspaceRef {
+  taskType: VisionTaskType;
+  projectSlug: string;
+  projectName: string;
+  relativePath: string;
+  updatedAt: string;
+}
+
 export interface FirmwareBuildRecord {
   id: string;
   projectId: string;

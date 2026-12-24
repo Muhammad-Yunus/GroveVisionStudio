@@ -790,3 +790,93 @@ export async function listFirmwareBuildsByProject(projectId: string): Promise<Fi
     createdAt: r.createdAt.toISOString(),
   }));
 }
+
+/**
+ * Atomically replaces ONLY the ML state (datasets, dataset_samples, training_jobs)
+ * for a given projectId without touching projects, project_versions, or firmware_builds.
+ */
+export async function replaceProjectMlState(
+  projectId: string,
+  nextDataset: DatasetRecord,
+  nextSamples: DatasetSampleRecord[],
+  nextJobs: TrainingJobRecord[],
+): Promise<{ previousImageKeys: string[]; previousModelKeys: string[] }> {
+  const db = getDb();
+
+  const oldSamples = await db
+    .select({ imageKey: schema.datasetSamples.imageKey })
+    .from(schema.datasetSamples)
+    .where(eq(schema.datasetSamples.projectId, projectId));
+  const oldJobs = await db
+    .select({ tfliteVelaKey: schema.trainingJobs.tfliteVelaKey })
+    .from(schema.trainingJobs)
+    .where(eq(schema.trainingJobs.projectId, projectId));
+
+  db.transaction((tx) => {
+    tx.delete(schema.trainingJobs).where(eq(schema.trainingJobs.projectId, projectId)).run();
+    tx.delete(schema.datasetSamples).where(eq(schema.datasetSamples.projectId, projectId)).run();
+    tx.delete(schema.datasets).where(eq(schema.datasets.projectId, projectId)).run();
+
+    tx.insert(schema.datasets)
+      .values({
+        id: nextDataset.id,
+        projectId,
+        name: nextDataset.name,
+        classNames: nextDataset.classNames,
+        createdAt: new Date(nextDataset.createdAt),
+      })
+      .run();
+
+    for (const s of nextSamples) {
+      tx.insert(schema.datasetSamples)
+        .values({
+          id: s.id,
+          datasetId: nextDataset.id,
+          projectId,
+          filename: s.filename,
+          imageKey: s.imageKey,
+          width: s.width,
+          height: s.height,
+          split: s.split,
+          yoloAnnotations: s.yoloAnnotations,
+          createdAt: new Date(s.createdAt),
+        })
+        .run();
+    }
+
+    for (const j of nextJobs) {
+      tx.insert(schema.trainingJobs)
+        .values({
+          id: j.id,
+          projectId,
+          datasetId: nextDataset.id,
+          modelArch: j.modelArch,
+          hyperparams: j.hyperparams,
+          status: j.status,
+          currentEpoch: j.currentEpoch,
+          metrics: j.metrics,
+          tfliteVelaKey: j.tfliteVelaKey,
+          classNames: j.classNames ?? nextDataset.classNames,
+          logs: j.logs ?? [],
+          createdAt: new Date(j.createdAt),
+          updatedAt: new Date(j.updatedAt),
+        })
+        .run();
+    }
+  });
+
+  log.info('Replaced active ML workspace state in SQLite', {
+    projectId,
+    datasetId: nextDataset.id,
+    sampleCount: nextSamples.length,
+    jobCount: nextJobs.length,
+  });
+
+  return {
+    previousImageKeys: oldSamples.map((s) => s.imageKey).filter(Boolean),
+    previousModelKeys: oldJobs
+      .map((j) => j.tfliteVelaKey)
+      .filter((k): k is string => Boolean(k)),
+  };
+}
+
