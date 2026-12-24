@@ -382,7 +382,7 @@ export const ModelWorkspaceModal: React.FC<ModelWorkspaceModalProps> = ({
               Model Training Workspaces
             </div>
             <div className="text-[10px] text-[#605E5C] font-mono-tabular truncate">
-              {rootPath}/&lt;vision_task_type&gt;/&lt;project_name&gt;/ (separate from XIAO Flow Canvas)
+              {rootPath}/&lt;vision_task_type&gt;/&lt;project_name&gt;/
             </div>
           </div>
           <button

@@ -733,7 +733,7 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
               </span>
             ) : (
               <span className="text-[#605E5C] italic truncate">
-                Unsaved (separate from XIAO Flow Canvas)
+                Unsaved
               </span>
             )}
           </div>

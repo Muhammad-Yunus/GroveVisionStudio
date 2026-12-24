@@ -113,18 +113,19 @@ if [ ! -f ".env" ] && [ -f ".env.example" ]; then
   cp .env.example .env
   echo "  Created .env from .env.example"
 fi
-mkdir -p .data
+mkdir -p .data/projects .data/logs workspace_models
 
 retry_cmd env NPM_CONFIG_PRODUCTION=false npm install --include=dev --legacy-peer-deps --no-audit --no-fund
 npx tsx --version >/dev/null
 npx vite --version >/dev/null
+node -e "import('better-sqlite3').then(({default:D})=>{const db=new D(':memory:');if(db.prepare('SELECT 1 AS ok').get().ok!==1)process.exit(1);db.close();console.log('  [OK] better-sqlite3 native addon verified.');})"
 npm run lint
 npm run build
 if [ ! -f "dist/index.html" ]; then
   echo "[ERROR] npm run build completed without dist/index.html!" >&2
   exit 1
 fi
-echo "  [OK] TypeScript check, tsx runtime, and Vite production bundle verified."
+echo "  [OK] TypeScript check, better-sqlite3, tsx runtime, and Vite production bundle verified."
 
 # 4. Install arduino-cli + esp32:esp32 core + Seeed Arduino SSCMA + smoke-compile
 echo "[4/6] Installing arduino-cli, ESP32-S3 core, and Seeed Arduino SSCMA..."
@@ -237,7 +238,7 @@ vela --version
 if [ "$SETUP_ONLY" -eq 1 ]; then
   echo "================================================================"
   echo " Setup & Verification COMPLETE (--setup-only). Ready to run:"
-  echo "   PORT=3000 NODE_ENV=production SSCMA_DIR=\"$SSCMA_DIR\" npm start"
+  echo "   PORT=3000 NODE_ENV=production APP_ROOT=\"$APP_DIR\" SSCMA_DIR=\"$SSCMA_DIR\" SSCMA_PYTHON=\"$PYTHON_BIN\" WORKSPACE_MODELS_DIR=\"$APP_DIR/workspace_models\" npm start"
   echo "================================================================"
   exit 0
 fi
@@ -266,13 +267,15 @@ elif command -v lsof >/dev/null 2>&1; then
 fi
 sleep 1
 
-SERVER_LOG="$APP_DIR/.data/grove_vision_studio.log"
-PORT=3000 NODE_ENV=production SSCMA_DIR="$SSCMA_DIR" ARDUINO_CLI_PATH="$ARDUINO_CLI_PATH" \
+SERVER_LOG="$APP_DIR/.data/logs/grove_vision_studio.log"
+mkdir -p "$APP_DIR/.data/logs"
+PORT=3000 NODE_ENV=production APP_ROOT="$APP_DIR" SSCMA_DIR="$SSCMA_DIR" SSCMA_PYTHON="$PYTHON_BIN" \
+  WORKSPACE_MODELS_DIR="$APP_DIR/workspace_models" ARDUINO_CLI_PATH="$ARDUINO_CLI_PATH" \
   npx tsx server.ts > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
 
-echo "Waiting for server health check on http://127.0.0.1:3000/api/health..."
+echo "Waiting for server health check on http://127.0.0.1:3000/api/health?refresh=1..."
 READY=0
 for _ in $(seq 1 30); do
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -280,7 +283,7 @@ for _ in $(seq 1 30); do
     tail -n 40 "$SERVER_LOG" >&2 || true
     exit 1
   fi
-  if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+  if curl -fsS "http://127.0.0.1:3000/api/health?refresh=1" >/dev/null 2>&1; then
     READY=1
     break
   fi
@@ -293,6 +296,8 @@ if [ "$READY" -ne 1 ]; then
   exit 1
 fi
 
-echo "Health: $(curl -s http://127.0.0.1:3000/api/health)"
+HEALTH_JSON="$(curl -s "http://127.0.0.1:3000/api/health?refresh=1")"
+echo "Health: $HEALTH_JSON"
+curl -fsS "http://127.0.0.1:3000/api/model-workspaces" >/dev/null && echo "  [OK] /api/model-workspaces endpoint ready (workspace_models/)."
 echo "Launching Cloudflare HTTPS tunnel for WebSerial support..."
 cloudflared tunnel --url http://127.0.0.1:3000
