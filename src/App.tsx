@@ -1210,7 +1210,12 @@ export default function App() {
       });
       setGroveConnected(true);
       setConsoleTab('serial');
-      await sscmaRef.current?.queryDeviceInfo();
+      appendLog(
+        'serial',
+        'Waiting briefly for Grove Vision V2 boot window before querying AT+ID? / AT+MODEL? / AT+INFO?...',
+        'info',
+      );
+      await sscmaRef.current?.waitForBootAndQueryInfo();
     } catch (err) {
       const name = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
       if (name === 'NotFoundError') {
@@ -1235,7 +1240,11 @@ export default function App() {
       return;
     }
     try {
-      await sscmaRef.current.queryDeviceInfo();
+      if (sscmaRef.current.isInBootloaderMenu()) {
+        await sscmaRef.current.waitForBootAndQueryInfo();
+      } else {
+        await sscmaRef.current.queryDeviceInfo();
+      }
     } catch (err) {
       appendLog('serial', `Failed to query device model info: ${(err as Error).message}`, 'warn');
     }

@@ -196,6 +196,11 @@ export class SscmaSerialClient {
   private reading = false;
   private pausedForFlash = false;
   private disconnectNotified = false;
+  private inXmodemMenu = false;
+  private bootCooldownUntil = 0;
+  private bootAutoRebootSent = false;
+  private bootBannerLogAt = 0;
+  private xmodemMenuLogAt = 0;
   private cleanupDisconnectListener: (() => void) | null = null;
   private textDecoder = new TextDecoder();
   private textEncoder = new TextEncoder();
@@ -232,6 +237,10 @@ export class SscmaSerialClient {
 
   public getPort(): SerialPortLike | null {
     return this.port;
+  }
+
+  public isInBootloaderMenu(): boolean {
+    return this.inXmodemMenu;
   }
 
   public async connect(
@@ -271,10 +280,21 @@ export class SscmaSerialClient {
       throw new Error(formatSerialOpenError(err, port, baudRate));
     }
 
+    // De-assert DTR/RTS to idle state so CH343 does not hold Himax WE2 in reset.
+    if (port.setSignals) {
+      await port.setSignals({ dataTerminalReady: false, requestToSend: false }).catch(() => {});
+    }
+
     this.port = port;
     this.reading = true;
     this.pausedForFlash = false;
     this.disconnectNotified = false;
+    this.inXmodemMenu = false;
+    this.bootAutoRebootSent = false;
+    this.bootBannerLogAt = 0;
+    this.xmodemMenuLogAt = 0;
+    // Wait silently past the WE2 100 ms bootloader window in case CH343 open pulsed reset.
+    this.bootCooldownUntil = Date.now() + 1200;
     this.lineBuffer = '';
     this.textDecoder = new TextDecoder();
     this.writeQueue = Promise.resolve();
@@ -295,6 +315,8 @@ export class SscmaSerialClient {
     this.disconnectNotified = true;
     this.reading = false;
     this.pausedForFlash = false;
+    this.inXmodemMenu = false;
+    this.bootCooldownUntil = 0;
     if (reason) {
       this.onLog(reason, 'warn');
     }
@@ -320,6 +342,8 @@ export class SscmaSerialClient {
   public async disconnect(): Promise<void> {
     this.reading = false;
     this.pausedForFlash = false;
+    this.inXmodemMenu = false;
+    this.bootCooldownUntil = 0;
     const shouldNotify = this.port !== null && !this.disconnectNotified;
     this.disconnectNotified = true;
 
@@ -396,6 +420,8 @@ export class SscmaSerialClient {
       throw new Error('Serial stream stayed locked; disconnect and reconnect Grove Vision V2 before flashing.');
     }
 
+    this.inXmodemMenu = false;
+    this.bootCooldownUntil = 0;
     this.lineBuffer = '';
     this.textDecoder = new TextDecoder();
     return this.port;
@@ -407,13 +433,36 @@ export class SscmaSerialClient {
       return;
     }
     this.pausedForFlash = false;
+    this.inXmodemMenu = false;
+    this.bootAutoRebootSent = false;
+    this.bootCooldownUntil = Date.now() + 800;
     this.lineBuffer = '';
     this.textDecoder = new TextDecoder();
     this.reading = true;
     this.readLoopPromise = this.readLoop();
   }
 
-  public sendCommand(command: string, ending: LineEnding = 'nlcr'): Promise<void> {
+  private async waitForBootCooldown(maxWaitMs = 2500): Promise<void> {
+    const deadline = Date.now() + maxWaitMs;
+    while (
+      Date.now() < this.bootCooldownUntil &&
+      Date.now() < deadline &&
+      this.reading &&
+      !this.pausedForFlash &&
+      !this.disconnectNotified &&
+      !this.inXmodemMenu
+    ) {
+      const remaining = Math.min(100, this.bootCooldownUntil - Date.now());
+      if (remaining <= 0) break;
+      await sleepMs(remaining);
+    }
+  }
+
+  public sendCommand(
+    command: string,
+    ending: LineEnding = 'nlcr',
+    options?: { bypassBootGuard?: boolean },
+  ): Promise<void> {
     const op = this.writeQueue.then(async () => {
       if (this.pausedForFlash) {
         throw new Error('Cannot send AT command while XMODEM flashing is in progress');
@@ -422,20 +471,45 @@ export class SscmaSerialClient {
         throw new Error('Grove Vision V2 is not connected');
       }
 
+      const trimmed = command.trim();
+      const isRebootChoice = trimmed === '0' && this.inXmodemMenu;
+      const bypass = options?.bypassBootGuard === true || isRebootChoice;
+
+      if (!bypass) {
+        await this.waitForBootCooldown();
+        if (this.pausedForFlash) {
+          throw new Error('Cannot send AT command while XMODEM flashing is in progress');
+        }
+        if (!this.port || !this.port.writable || this.disconnectNotified) {
+          throw new Error('Grove Vision V2 is not connected');
+        }
+        if (this.inXmodemMenu) {
+          throw new Error(
+            'Grove Vision V2 is in X-Modem bootloader menu. Send "0" (or press RST) to reboot into SSCMA firmware before sending AT commands.',
+          );
+        }
+      }
+
+      const effectiveEnding: LineEnding = isRebootChoice ? 'none' : ending;
       const suffix =
-        ending === 'nlcr'
+        effectiveEnding === 'nlcr'
           ? '\r\n'
-          : ending === 'nl'
+          : effectiveEnding === 'nl'
             ? '\n'
-            : ending === 'cr'
+            : effectiveEnding === 'cr'
               ? '\r'
               : '';
 
-      const payload = this.textEncoder.encode(`${command}${suffix}`);
+      if (isRebootChoice) {
+        this.inXmodemMenu = false;
+        this.bootCooldownUntil = Date.now() + 1500;
+      }
+
+      const payload = this.textEncoder.encode(`${isRebootChoice ? '0' : command}${suffix}`);
       const writer = this.port.writable.getWriter();
       try {
         await writer.write(payload);
-        this.onLog(`>> ${command}`, 'tx');
+        this.onLog(isRebootChoice ? '>> 0 (X-Modem reboot)' : `>> ${command}`, 'tx');
       } catch (err) {
         if (isPortLostError(err)) {
           void this.handleUnexpectedDisconnect('Grove Vision V2 disconnected during command write.');
@@ -479,11 +553,65 @@ export class SscmaSerialClient {
     await this.sendCommand(`AT+TIOU=${clamped}`, 'cr');
   }
 
+  public async waitForBootAndQueryInfo(): Promise<void> {
+    await this.waitForBootCooldown(2500);
+    if (!this.isStreamAlive() || this.pausedForFlash || this.disconnectNotified) return;
+
+    const tryExitXmodemOnce = async (): Promise<boolean> => {
+      if (!this.inXmodemMenu) return true;
+      if (this.bootAutoRebootSent) {
+        this.onLog(
+          'Grove Vision V2 remained in X-Modem bootloader menu. Press the physical RST button or replug USB, then reconnect.',
+          'warn',
+        );
+        return false;
+      }
+      this.bootAutoRebootSent = true;
+      this.onLog(
+        'Detected X-Modem bootloader menu — sending "0" once to reboot into SSCMA firmware...',
+        'info',
+      );
+      await this.sendCommand('0', 'none', { bypassBootGuard: true });
+      await this.waitForBootCooldown(2500);
+      if (!this.isStreamAlive() || this.pausedForFlash || this.disconnectNotified) return false;
+      if (this.inXmodemMenu) {
+        this.onLog(
+          'Board is still showing X-Modem menu after reboot attempt. Press the physical RST button or check that SSCMA firmware is flashed.',
+          'warn',
+        );
+        return false;
+      }
+      return true;
+    };
+
+    if (this.inXmodemMenu) {
+      const recovered = await tryExitXmodemOnce();
+      if (!recovered) return;
+    }
+
+    await this.queryDeviceInfo();
+
+    // If the board was already sitting silently at the X-Modem prompt before connect,
+    // the first AT+ID? triggers a menu reprint. Recover once and re-query after reboot.
+    if (this.inXmodemMenu && !this.bootAutoRebootSent) {
+      const recovered = await tryExitXmodemOnce();
+      if (recovered && this.isStreamAlive() && !this.pausedForFlash && !this.disconnectNotified) {
+        await this.queryDeviceInfo();
+      }
+    }
+  }
+
   public async queryDeviceInfo(): Promise<void> {
+    const canContinue = () =>
+      this.isStreamAlive() && !this.pausedForFlash && !this.disconnectNotified && !this.inXmodemMenu;
+
+    if (!canContinue()) return;
     await this.sendCommand('AT+ID?', 'cr');
-    await new Promise((r) => setTimeout(r, 80));
+    await sleepMs(100);
+    if (!canContinue()) return;
     await this.sendCommand('AT+MODEL?', 'cr');
-    await new Promise((r) => setTimeout(r, 80));
+    await sleepMs(100);
+    if (!canContinue()) return;
     await this.sendCommand('AT+INFO?', 'cr');
   }
 
@@ -664,6 +792,49 @@ export class SscmaSerialClient {
   }
 
   private handleLine(line: string): void {
+    const lower = line.toLowerCase();
+    const isFirstBlBanner = lower.includes('1st bl modem');
+    const isBootWaitPrompt =
+      lower.includes('please input any key to enter x-modem mode') ||
+      lower.includes('waiting input key');
+    const isXmodemMenuLine =
+      lower.includes('set x-modem flag = yes') ||
+      lower.includes('[0] reboot system') ||
+      lower.includes('[1] xmodem download and burn fw image');
+
+    if (isFirstBlBanner) {
+      this.inXmodemMenu = false;
+      this.bootCooldownUntil = Math.max(this.bootCooldownUntil, Date.now() + 1400);
+      if (Date.now() - this.bootBannerLogAt > 1500) {
+        this.bootBannerLogAt = Date.now();
+        this.onLog(
+          'WE2 bootloader detected — holding AT commands silently while SSCMA firmware boots...',
+          'info',
+        );
+      }
+    } else if (isBootWaitPrompt) {
+      this.bootCooldownUntil = Math.max(this.bootCooldownUntil, Date.now() + 1200);
+      if (Date.now() - this.bootBannerLogAt > 1500) {
+        this.bootBannerLogAt = Date.now();
+        this.onLog(
+          'WE2 100 ms bootloader window active — waiting silently to avoid entering X-Modem mode...',
+          'info',
+        );
+      }
+    }
+
+    if (isXmodemMenuLine) {
+      this.inXmodemMenu = true;
+      this.bootCooldownUntil = Math.max(this.bootCooldownUntil, Date.now() + 1500);
+      if (Date.now() - this.xmodemMenuLogAt > 2500) {
+        this.xmodemMenuLogAt = Date.now();
+        this.onLog(
+          'Grove Vision V2 entered X-Modem bootloader menu — AT commands are paused to avoid looping (send "0" or press RST to reboot).',
+          'warn',
+        );
+      }
+    }
+
     if (line.startsWith('{') && line.endsWith('}')) {
       try {
         const parsed = JSON.parse(line) as SscmaInferencePayload & {
@@ -673,6 +844,9 @@ export class SscmaSerialClient {
           };
         };
         if (parsed && typeof parsed === 'object') {
+          this.inXmodemMenu = false;
+          this.bootCooldownUntil = 0;
+          this.bootAutoRebootSent = false;
           if (
             parsed.data?.boxes ||
             parsed.data?.image ||
