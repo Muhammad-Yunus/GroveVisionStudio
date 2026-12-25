@@ -25,6 +25,7 @@ def build_subprocess_env() -> dict[str, str]:
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["MPLBACKEND"] = "Agg"
     return env
 
 
@@ -545,7 +546,7 @@ def main():
         stage = "STAGE 2/5: ModelAssistant Train"
         emit(
             "log",
-            message=f"[{stage}] Launching tools/train.py ({args.arch}, {args.epochs} epochs, {args.imgsz}x{args.imgsz})...",
+            message=f"[{stage}] Launching tools/train.py ({args.arch}, {args.epochs} epochs, {args.imgsz}x{args.imgsz}) using {sys.executable}...",
         )
         train_cmd = [
             sys.executable,

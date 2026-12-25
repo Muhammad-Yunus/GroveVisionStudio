@@ -9,6 +9,8 @@ import {
   Position,
   addEdge,
   useReactFlow,
+  useViewport,
+  useViewportStore,
   type Connection,
   type Edge,
   type Node,
@@ -249,23 +251,53 @@ const nodeTypes = {
   studioNode: StudioNodeCard,
 };
 
-const AutoFitHandler: React.FC<{ nodeIdsKey: string; showLibrary: boolean }> = ({
-  nodeIdsKey,
-  showLibrary,
-}) => {
+const SafeGridBackground: React.FC = () => {
+  const { x, y, zoom } = useViewport();
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(zoom) || zoom <= 0) {
+    return null;
+  }
+  return (
+    <Background
+      id="grove-canvas-grid"
+      bgColor="#FFFFFF"
+      variant={BackgroundVariant.Lines}
+      gap={24}
+      lineWidth={1}
+      color="#E2E8F0"
+    />
+  );
+};
+
+const AutoFitHandler: React.FC<{
+  nodeIdsKey: string;
+  showLibrary: boolean;
+  containerRef: React.RefObject<HTMLDivElement | null>;
+}> = ({ nodeIdsKey, showLibrary, containerRef }) => {
   const { fitView } = useReactFlow();
+  const hasViewportSize = useViewportStore(
+    (s) => Number.isFinite(s.width) && s.width > 0 && Number.isFinite(s.height) && s.height > 0,
+  );
   const prevRef = React.useRef<{ ids: Set<string>; showLibrary: boolean } | null>(null);
   useEffect(() => {
+    // Never trigger d3-zoom animated transitions while the container has 0x0 extent
+    // (d3-zoom computes k = w / l[2] = 0 / 0 = NaN, which propagates NaN x/y to SVG pattern).
+    if (!hasViewportSize) return;
     const nextIds = new Set(nodeIdsKey ? nodeIdsKey.split(',') : []);
     const prev = prevRef.current;
-    prevRef.current = { ids: nextIds, showLibrary };
+
+    const runSafeFit = (duration: number) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      void fitView({ padding: '16%', duration });
+    };
 
     if (!prev) {
-      const id = window.setTimeout(() => {
-        void fitView({ padding: 0.16, duration: 150 });
-      }, 60);
+      prevRef.current = { ids: nextIds, showLibrary };
+      const id = window.setTimeout(() => runSafeFit(0), 60);
       return () => window.clearTimeout(id);
     }
+
+    prevRef.current = { ids: nextIds, showLibrary };
     const layoutChanged = prev.showLibrary !== showLibrary;
     // Only auto-fit on preset/project swaps where most nodes change, not on single add/delete/undo
     let overlap = 0;
@@ -278,12 +310,10 @@ const AutoFitHandler: React.FC<{ nodeIdsKey: string; showLibrary: boolean }> = (
       overlap / Math.max(nextIds.size, prev.ids.size) < 0.5;
 
     if (layoutChanged || isMajorSwap) {
-      const id = window.setTimeout(() => {
-        void fitView({ padding: 0.16, duration: 150 });
-      }, 60);
+      const id = window.setTimeout(() => runSafeFit(150), 60);
       return () => window.clearTimeout(id);
     }
-  }, [nodeIdsKey, showLibrary, fitView]);
+  }, [nodeIdsKey, showLibrary, hasViewportSize, fitView, containerRef]);
   return null;
 };
 
@@ -334,6 +364,7 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
   const [nodePreviews, setNodePreviews] = useState(true);
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
   const [connectError, setConnectError] = useState<string | null>(null);
+  const canvasContainerRef = React.useRef<HTMLDivElement | null>(null);
   const [measuredById, setMeasuredById] = useState<
     Record<string, { width?: number; height?: number }>
   >({});
@@ -349,22 +380,34 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
 
   const rfNodes: Array<Node<StudioNodeData & { hasIncomingEdge?: boolean; hasOutgoingEdge?: boolean }>> = useMemo(
     () =>
-      graph.nodes.map((n) => ({
-        id: n.id,
-        type: 'studioNode',
-        position: n.position,
-        selected: n.id === selectedNodeId,
-        ...(measuredById[n.id]?.width && measuredById[n.id]?.height
-          ? { measured: measuredById[n.id] }
-          : {}),
-        data: {
-          ...n.data,
-          hasIncomingEdge: graph.edges.some((e) => e.target === n.id),
-          hasOutgoingEdge: graph.edges.some((e) => e.source === n.id),
-          showPreview: nodePreviews && n.data.kind === 'camera_ov5647',
-          previewImageUrl: livePreviewFrameUrl || n.data.previewImageUrl,
-        },
-      })),
+      graph.nodes.map((n) => {
+        const measured = measuredById[n.id];
+        const hasValidMeasured =
+          measured?.width !== undefined &&
+          measured?.height !== undefined &&
+          Number.isFinite(measured.width) &&
+          Number.isFinite(measured.height) &&
+          measured.width > 0 &&
+          measured.height > 0;
+        const safePos = {
+          x: Number.isFinite(n.position?.x) ? n.position.x : 0,
+          y: Number.isFinite(n.position?.y) ? n.position.y : 0,
+        };
+        return {
+          id: n.id,
+          type: 'studioNode',
+          position: safePos,
+          selected: n.id === selectedNodeId,
+          ...(hasValidMeasured ? { measured } : {}),
+          data: {
+            ...n.data,
+            hasIncomingEdge: graph.edges.some((e) => e.target === n.id),
+            hasOutgoingEdge: graph.edges.some((e) => e.source === n.id),
+            showPreview: nodePreviews && n.data.kind === 'camera_ov5647',
+            previewImageUrl: livePreviewFrameUrl || n.data.previewImageUrl,
+          },
+        };
+      }),
     [graph.nodes, graph.edges, selectedNodeId, nodePreviews, livePreviewFrameUrl, measuredById],
   );
 
@@ -426,7 +469,14 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
     let measuredChanged = false;
     const measuredUpdates: Record<string, { width?: number; height?: number }> = {};
     for (const n of applied) {
-      if (n.measured?.width && n.measured?.height) {
+      if (
+        typeof n.measured?.width === 'number' &&
+        typeof n.measured?.height === 'number' &&
+        Number.isFinite(n.measured.width) &&
+        Number.isFinite(n.measured.height) &&
+        n.measured.width > 0 &&
+        n.measured.height > 0
+      ) {
         const prev = measuredById[n.id];
         if (
           !prev ||
@@ -456,7 +506,10 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
       return {
         id: n.id,
         type: n.type || 'studioNode',
-        position: n.position,
+        position: {
+          x: Number.isFinite(n.position?.x) ? n.position.x : 0,
+          y: Number.isFinite(n.position?.y) ? n.position.y : 0,
+        },
         data: cleanData,
       };
     });
@@ -696,7 +749,10 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
       )}
 
       {/* React Flow Grid-Line Canvas */}
-      <div className="relative flex-1 min-w-0 min-h-0 h-full bg-white overflow-hidden">
+      <div
+        ref={canvasContainerRef}
+        className="relative flex-1 min-w-0 min-h-0 h-full bg-white overflow-hidden"
+      >
         {/* Top Overlay Bar inside Canvas */}
         <div className="absolute top-2.5 left-3 right-3 z-10 flex items-center justify-between gap-2 pointer-events-none">
           <div className="pointer-events-auto flex items-center gap-2 min-w-0">
@@ -812,7 +868,7 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
             }}
             deleteKeyCode={null}
             fitView
-            fitViewOptions={{ padding: 0.16 }}
+            fitViewOptions={{ padding: '16%' }}
             proOptions={{ hideAttribution: true }}
             style={{ backgroundColor: '#FFFFFF' }}
             className="bg-white"
@@ -820,16 +876,13 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
             <AutoFitHandler
               nodeIdsKey={graph.nodes.map((n) => n.id).join(',')}
               showLibrary={showLibrary}
+              containerRef={canvasContainerRef}
             />
-            <Background
-              id="grove-canvas-grid"
-              bgColor="#FFFFFF"
-              variant={BackgroundVariant.Lines}
-              gap={24}
-              lineWidth={1}
-              color="#E2E8F0"
+            <SafeGridBackground />
+            <Controls
+              fitViewOptions={{ padding: '16%' }}
+              className="!bg-white !border !border-[#E1DFDD] !shadow-xs"
             />
-            <Controls className="!bg-white !border !border-[#E1DFDD] !shadow-xs" />
           </ReactFlow>
         </ReactFlowProvider>
       </div>

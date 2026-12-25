@@ -48,8 +48,8 @@ retry_cmd() {
 
 # 0. Resolve project root (works inside cloned repo or standalone execution)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_URL="${REPO_URL:-https://github.com/Muhammad-Yunus/Grove-Vision-Studio.git}"
-APP_DIR="${APP_DIR:-/content/Grove-Vision-Studio}"
+REPO_URL="${REPO_URL:-https://github.com/Muhammad-Yunus/GroveVisionStudio.git}"
+APP_DIR="${APP_DIR:-/content/GroveVisionStudio}"
 
 if [ -f "$SCRIPT_DIR/package.json" ] && [ -f "$SCRIPT_DIR/server.ts" ]; then
   APP_DIR="$SCRIPT_DIR"
@@ -188,14 +188,37 @@ echo "  [OK] arduino-cli verified ($("$ARDUINO_CLI_PATH" version)) & XIAO ESP32S
 
 # 5. Python + ModelAssistant (SSCMA) + onnx2tf + Arm Ethos-U Vela
 echo "[5/6] Installing ModelAssistant (SSCMA) + Arm Ethos-U Vela worker toolchain..."
-PYTHON_BIN="${SSCMA_PYTHON:-$(command -v python3.12 || command -v python3)}"
-PY_OK="$("$PYTHON_BIN" -c 'import sys; print(1 if sys.version_info >= (3, 12) else (2 if sys.version_info >= (3, 10) else 0))')"
+if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  run_root apt-get install -y -qq python3.12-venv python3-pip >/dev/null 2>&1 || \
+    run_root apt-get install -y -qq python3-venv python3-pip >/dev/null 2>&1 || true
+fi
+
+BASE_PY="$(command -v python3.12 || command -v python3)"
+PY_OK="$("$BASE_PY" -c 'import sys; print(1 if sys.version_info >= (3, 12) else (2 if sys.version_info >= (3, 10) else 0))')"
 if [ "$PY_OK" = "0" ]; then
-  echo "[ERROR] Python >= 3.10 required (3.12 recommended for onnx2tf>=2.5.0). Found $("$PYTHON_BIN" --version)." >&2
+  echo "[ERROR] Python >= 3.10 required (3.12 recommended for onnx2tf>=2.5.0). Found $("$BASE_PY" --version)." >&2
   exit 1
 elif [ "$PY_OK" = "2" ]; then
-  echo "[WARN] Detected $("$PYTHON_BIN" --version); onnx2tf>=2.5.0 officially requires Python >=3.12 (Colab default). Attempting install..."
+  echo "[WARN] Detected $("$BASE_PY" --version); onnx2tf>=2.5.0 officially requires Python >=3.12 (Colab default). Attempting install..."
 fi
+
+if [ -n "${SSCMA_PYTHON:-}" ] && [ -x "$SSCMA_PYTHON" ]; then
+  PYTHON_BIN="$SSCMA_PYTHON"
+  VENV_DIR="$(dirname "$(dirname "$PYTHON_BIN")")"
+else
+  if [ -d /content ]; then
+    VENV_DIR="/content/venv_sscma"
+  else
+    VENV_DIR="$APP_DIR/.venv-sscma"
+  fi
+  if [ ! -x "$VENV_DIR/bin/python" ]; then
+    echo "  [INFO] Creating Python virtualenv at $VENV_DIR (bypasses PEP 668)..."
+    "$BASE_PY" -m venv "$VENV_DIR" --system-site-packages
+  fi
+  PYTHON_BIN="$VENV_DIR/bin/python"
+fi
+echo "  [OK] Python runtime: $("$PYTHON_BIN" --version) ($PYTHON_BIN)"
 
 SSCMA_DIR="${SSCMA_DIR:-/content/ModelAssistant}"
 export SSCMA_DIR
@@ -208,18 +231,22 @@ if [ ! -d "$SSCMA_DIR" ]; then
 fi
 
 export PIP_DISABLE_PIP_VERSION_CHECK=1
-"$PYTHON_BIN" -m pip install -q --upgrade pip setuptools wheel packaging pyserial
+export MPLBACKEND="Agg"
+# Pin setuptools==81.0.0 to match onnx2tf 2.6.8 and avoid setuptools 82+/84+ conflicts
+"$PYTHON_BIN" -m pip install -q --upgrade pip "setuptools==81.0.0" wheel packaging pyserial
 retry_cmd "$PYTHON_BIN" -m pip install -q --prefer-binary --upgrade-strategy only-if-needed -r "$SSCMA_DIR/requirements.txt"
 # NOTE: ModelAssistant tools/export.py uses onnx2tf flatbuffer-direct path (ai-edge-litert + protobuf 7.x),
 # NOT TensorFlow SavedModel; omit tf-keras/tensorflow here to prevent protobuf/numpy dependency conflicts.
 retry_cmd "$PYTHON_BIN" -m pip install -q --prefer-binary --upgrade-strategy only-if-needed \
   "numpy>=1.23.0,<2.3.0" "ethos-u-vela>=4.2.0,<=5.1.0" \
   six "onnx2tf>=2.5.0,<=2.6.8" onnx-graphsurgeon sng4onnx sne4onnx onnxoptimizer ai-edge-litert flatbuffers
-"$PYTHON_BIN" -m pip install -q -e "$SSCMA_DIR" --no-deps || true
+"$PYTHON_BIN" -m pip install -q --no-build-isolation -e "$SSCMA_DIR" --no-deps || \
+  "$PYTHON_BIN" -m pip install -q -e "$SSCMA_DIR" --no-deps || true
 
 "$PYTHON_BIN" -m py_compile server/workers/train_sscma.py
 "$PYTHON_BIN" - <<PYVERIFY
 import os, sys
+os.environ["MPLBACKEND"] = "Agg"
 from pathlib import Path
 sscma_dir = Path(os.environ["SSCMA_DIR"])
 sys.path.insert(0, str(sscma_dir))
@@ -232,7 +259,13 @@ major_minor = tuple(int(x) for x in np.__version__.split(".")[:2])
 assert (1, 23) <= major_minor < (2, 3), f"Incompatible numpy {np.__version__}"
 print(f"  [OK] Pruning + Vela toolchain verified: torch={torch.__version__}, numpy={np.__version__}, cuda={torch.cuda.is_available()}")
 PYVERIFY
-vela --version
+
+VELA_PATH="$(command -v vela || true)"
+if [ -f "$VENV_DIR/bin/vela" ]; then
+  run_root ln -sf "$VENV_DIR/bin/vela" /usr/local/bin/vela >/dev/null 2>&1 || true
+  VELA_PATH="$VENV_DIR/bin/vela"
+fi
+"$VELA_PATH" --version
 
 # 6. Install cloudflared (auto-detect x86_64/arm64) for HTTPS WebSerial tunnel
 if [ "$SETUP_ONLY" -eq 1 ]; then
@@ -270,6 +303,7 @@ sleep 1
 SERVER_LOG="$APP_DIR/.data/logs/grove_vision_studio.log"
 mkdir -p "$APP_DIR/.data/logs"
 PORT=3000 NODE_ENV=production APP_ROOT="$APP_DIR" SSCMA_DIR="$SSCMA_DIR" SSCMA_PYTHON="$PYTHON_BIN" \
+  VELA_PATH="$VELA_PATH" MPLBACKEND="Agg" \
   WORKSPACE_MODELS_DIR="$APP_DIR/workspace_models" ARDUINO_CLI_PATH="$ARDUINO_CLI_PATH" \
   npx tsx server.ts > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!

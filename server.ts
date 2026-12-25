@@ -249,6 +249,7 @@ function getPythonCandidates(): string[] {
     candidates.push(path.join(root, 'venv', 'Scripts', 'python.exe'));
     candidates.push(path.join(root, 'venv', 'bin', 'python'));
   }
+  candidates.push('/content/venv_sscma/bin/python');
   candidates.push('/opt/sscma-venv/bin/python');
   return [...new Set(candidates)];
 }
@@ -1823,11 +1824,15 @@ async function startServer(): Promise<void> {
         }
 
         const venvBinDir = path.dirname(pythonBin);
-        const workerEnv = {
+        const venvRoot = path.dirname(venvBinDir);
+        const hasPyVenvCfg = fs.existsSync(path.join(venvRoot, 'pyvenv.cfg'));
+        const workerEnv: NodeJS.ProcessEnv = {
           ...process.env,
           PYTHONUNBUFFERED: '1',
           PYTHONUTF8: '1',
           PYTHONIOENCODING: 'utf-8',
+          MPLBACKEND: 'Agg',
+          ...(hasPyVenvCfg ? { VIRTUAL_ENV: venvRoot } : {}),
           PATH: venvBinDir !== '.' ? `${venvBinDir}${path.delimiter}${process.env.PATH || ''}` : process.env.PATH,
         };
         const proc = spawn(pythonBin, workerArgs, { shell: false, env: workerEnv });
