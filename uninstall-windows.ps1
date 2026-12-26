@@ -517,7 +517,8 @@ try {
     # -----------------------------------------------------------------------
     Write-Log -Level 'STEP' -Message '3. App-Local Dependencies & Build Artifacts'
     $appLocalTargets = @(
-        @{ Path = (Join-Path $AppDir '.venv-sscma');           Name = 'Isolated Python ML venv (.venv-sscma)';         Reason = 'App-local virtual environment (~2-4 GB).' },
+        @{ Path = (Join-Path $AppDir '.venv-sscma');           Name = 'Isolated Python ML venv (.venv-sscma)';         Reason = 'App-local PyTorch + Vela virtual environment (~2-4 GB).' },
+        @{ Path = (Join-Path $AppDir '.venv-tf-export');       Name = 'Isolated TF Export venv (.venv-tf-export)';     Reason = 'App-local TensorFlow + onnx2tf virtual environment (~1-2 GB).' },
         @{ Path = (Join-Path $AppDir '.tools\ModelAssistant'); Name = 'ModelAssistant SSCMA repo (.tools\ModelAssistant)'; Reason = 'App-local clone of Seeed-Studio/ModelAssistant.' },
         @{ Path = (Join-Path $AppDir '.tools');                Name = 'Empty .tools folder';                           Reason = 'Removed only if empty after ModelAssistant cleanup.'; OnlyIfEmpty = $true },
         @{ Path = (Join-Path $AppDir 'node_modules');          Name = 'Node dependencies (node_modules)';              Reason = 'App-local npm packages.' },

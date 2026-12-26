@@ -138,8 +138,23 @@ fi
 
 if ! command -v arduino-cli >/dev/null 2>&1; then
   TMP_ACLI="$(mktemp -d)"
-  curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh -o "$TMP_ACLI/install.sh"
-  run_root env BINDIR="$ARDUINO_BIN_DIR" sh "$TMP_ACLI/install.sh"
+  ARCH="$(uname -m)"
+  case "$ARCH" in
+    x86_64|amd64) ACLI_ARCH="64bit" ;;
+    aarch64|arm64) ACLI_ARCH="ARM64" ;;
+    *) ACLI_ARCH="64bit" ;;
+  esac
+  TAR_URL="https://downloads.arduino.cc/arduino-cli/arduino-cli_latest_Linux_${ACLI_ARCH}.tar.gz"
+  if curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 20 "$TAR_URL" -o "$TMP_ACLI/arduino-cli.tar.gz"; then
+    tar -xzf "$TMP_ACLI/arduino-cli.tar.gz" -C "$TMP_ACLI" arduino-cli
+    run_root install -m 0755 "$TMP_ACLI/arduino-cli" "$ARDUINO_BIN_DIR/arduino-cli"
+    echo "  [OK] arduino-cli installed from downloads.arduino.cc"
+  else
+    echo "  [WARN] downloads.arduino.cc failed; falling back to GitHub install.sh with retry..."
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 20 \
+      https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh -o "$TMP_ACLI/install.sh"
+    run_root env BINDIR="$ARDUINO_BIN_DIR" sh "$TMP_ACLI/install.sh"
+  fi
   rm -rf "$TMP_ACLI"
 fi
 
@@ -151,11 +166,15 @@ if [ ! -x "$ARDUINO_CLI_PATH" ]; then
 fi
 
 "$ARDUINO_CLI_PATH" config init --overwrite >/dev/null 2>&1 || true
-"$ARDUINO_CLI_PATH" config set board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+"$ARDUINO_CLI_PATH" config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
 "$ARDUINO_CLI_PATH" config set network.connection_timeout 600s
 "$ARDUINO_CLI_PATH" config set library.enable_unsafe_install true
 
-retry_cmd "$ARDUINO_CLI_PATH" core update-index
+if ! retry_cmd "$ARDUINO_CLI_PATH" core update-index; then
+  echo "  [WARN] espressif.github.io index failed; trying raw.githubusercontent.com..."
+  "$ARDUINO_CLI_PATH" config set board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+  retry_cmd "$ARDUINO_CLI_PATH" core update-index
+fi
 retry_cmd "$ARDUINO_CLI_PATH" core install esp32:esp32
 retry_cmd "$ARDUINO_CLI_PATH" lib install "ArduinoJson"
 if ! "$ARDUINO_CLI_PATH" lib install "Seeed Arduino SSCMA"; then
@@ -232,14 +251,51 @@ fi
 
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 export MPLBACKEND="Agg"
-# Pin setuptools==81.0.0 to match onnx2tf 2.6.8 and avoid setuptools 82+/84+ conflicts
+# Pin setuptools==81.0.0 to avoid setuptools 82+/84+ conflicts
 "$PYTHON_BIN" -m pip install -q --upgrade pip "setuptools==81.0.0" wheel packaging pyserial
 retry_cmd "$PYTHON_BIN" -m pip install -q --prefer-binary --upgrade-strategy only-if-needed -r "$SSCMA_DIR/requirements.txt"
-# NOTE: ModelAssistant tools/export.py uses onnx2tf flatbuffer-direct path (ai-edge-litert + protobuf 7.x),
-# NOT TensorFlow SavedModel; omit tf-keras/tensorflow here to prevent protobuf/numpy dependency conflicts.
+
+# Always isolate onnx2tf (tf_converter backend) in its own venv.
+# Removes the broken flatbuffer_direct path and isolates flatbuffers==25.12.19 (onnx2tf) from flatbuffers==24.3.25 (ethos-u-vela==4.2.0).
+if [ -d /content ]; then
+  TF_EXPORT_VENV="/content/venv_tf_export"
+else
+  TF_EXPORT_VENV="$APP_DIR/.venv-tf-export"
+fi
+SYS_PY="$(command -v python3 || true)"
+if [ -n "$SYS_PY" ] && "$SYS_PY" -c "import tensorflow" >/dev/null 2>&1; then
+  if [ ! -x "$TF_EXPORT_VENV/bin/python" ]; then
+    echo "  [INFO] Creating isolated TF export virtualenv at $TF_EXPORT_VENV (inherits system TensorFlow)..."
+    "$SYS_PY" -m venv "$TF_EXPORT_VENV" --without-pip --system-site-packages
+  fi
+  TF_EXPORT_PYTHON="$TF_EXPORT_VENV/bin/python"
+  # Keep --python BEFORE install subcommand (required by pip >= 23) and bypass missing ensurepip on Colab Python 3.13
+  retry_cmd "$SYS_PY" -m pip --python "$TF_EXPORT_PYTHON" install -q --prefer-binary --upgrade-strategy only-if-needed \
+    "onnx2tf==2.6.8" onnx onnxruntime onnx-graphsurgeon sng4onnx sne4onnx onnxoptimizer onnxsim ai-edge-litert tf-keras
+else
+  if [ ! -x "$TF_EXPORT_VENV/bin/python" ]; then
+    echo "  [INFO] Creating isolated TF export virtualenv at $TF_EXPORT_VENV (installing TensorFlow)..."
+    "$BASE_PY" -m venv "$TF_EXPORT_VENV"
+  fi
+  TF_EXPORT_PYTHON="$TF_EXPORT_VENV/bin/python"
+  retry_cmd "$TF_EXPORT_PYTHON" -m pip install -q --upgrade pip "setuptools==81.0.0" wheel packaging
+  retry_cmd "$TF_EXPORT_PYTHON" -m pip install -q --prefer-binary --upgrade-strategy only-if-needed \
+    tensorflow tf-keras "onnx2tf==2.6.8" onnx onnxruntime \
+    onnx-graphsurgeon sng4onnx sne4onnx onnxoptimizer onnxsim ai-edge-litert opencv-python-headless
+fi
+"$TF_EXPORT_PYTHON" - <<'PYTF'
+import inspect, tensorflow as tf, onnx, onnxsim, onnx2tf, ai_edge_litert, tf_keras
+sig = inspect.signature(onnx2tf.convert)
+assert "tflite_backend" in sig.parameters, "onnx2tf.convert missing tflite_backend parameter"
+print(f"  [OK] Isolated tf_converter venv verified: tf={tf.__version__}, onnx2tf={onnx2tf.__version__}")
+PYTF
+export TF_EXPORT_PYTHON
+
+# Remove legacy onnx2tf / flatbuffer_direct converter packages from venv_sscma so flatbuffers==24.3.25 stays clean for Vela 4.2.0
+"$PYTHON_BIN" -m pip uninstall -y onnx2tf ai-edge-litert onnx-graphsurgeon sng4onnx sne4onnx onnxoptimizer >/dev/null 2>&1 || true
 retry_cmd "$PYTHON_BIN" -m pip install -q --prefer-binary --upgrade-strategy only-if-needed \
-  "numpy>=1.23.0,<2.3.0" "ethos-u-vela>=4.2.0,<=5.1.0" \
-  six "onnx2tf>=2.5.0,<=2.6.8" onnx-graphsurgeon sng4onnx sne4onnx onnxoptimizer ai-edge-litert flatbuffers
+  "numpy>=1.23.0,<2.3.0" "ethos-u-vela==4.2.0" "flatbuffers==24.3.25" six onnx onnxsim
+
 "$PYTHON_BIN" -m pip install -q --no-build-isolation -e "$SSCMA_DIR" --no-deps || \
   "$PYTHON_BIN" -m pip install -q -e "$SSCMA_DIR" --no-deps || true
 
@@ -253,11 +309,11 @@ sys.path.insert(0, str(sscma_dir))
 assert (sscma_dir / "tools" / "export.py").exists(), "Missing tools/export.py"
 assert (sscma_dir / "tools" / "vela_config.ini").exists(), "Missing tools/vela_config.ini"
 import numpy as np
-import torch, cv2, PIL, onnx, onnxsim, onnx2tf, ai_edge_litert, flatbuffers, onnx_graphsurgeon, sng4onnx, sne4onnx, onnxoptimizer, mmengine, sscma
+import torch, cv2, PIL, onnx, onnxsim, flatbuffers, mmengine, sscma
 assert hasattr(torch, "kthvalue"), "PyTorch kthvalue missing for Conv2d L1 pruning"
 major_minor = tuple(int(x) for x in np.__version__.split(".")[:2])
 assert (1, 23) <= major_minor < (2, 3), f"Incompatible numpy {np.__version__}"
-print(f"  [OK] Pruning + Vela toolchain verified: torch={torch.__version__}, numpy={np.__version__}, cuda={torch.cuda.is_available()}")
+print(f"  [OK] Pruning + Vela toolchain verified: torch={torch.__version__}, numpy={np.__version__}, cuda={torch.cuda.is_available()}, tf_export={os.environ.get('TF_EXPORT_PYTHON')}")
 PYVERIFY
 
 VELA_PATH="$(command -v vela || true)"
@@ -271,7 +327,7 @@ fi
 if [ "$SETUP_ONLY" -eq 1 ]; then
   echo "================================================================"
   echo " Setup & Verification COMPLETE (--setup-only). Ready to run:"
-  echo "   PORT=3000 NODE_ENV=production APP_ROOT=\"$APP_DIR\" SSCMA_DIR=\"$SSCMA_DIR\" SSCMA_PYTHON=\"$PYTHON_BIN\" WORKSPACE_MODELS_DIR=\"$APP_DIR/workspace_models\" npm start"
+  echo "   PORT=3000 NODE_ENV=production APP_ROOT=\"$APP_DIR\" SSCMA_DIR=\"$SSCMA_DIR\" SSCMA_PYTHON=\"$PYTHON_BIN\" TF_EXPORT_PYTHON=\"$TF_EXPORT_PYTHON\" VELA_PATH=\"$VELA_PATH\" WORKSPACE_MODELS_DIR=\"$APP_DIR/workspace_models\" npm start"
   echo "================================================================"
   exit 0
 fi
@@ -303,7 +359,7 @@ sleep 1
 SERVER_LOG="$APP_DIR/.data/logs/grove_vision_studio.log"
 mkdir -p "$APP_DIR/.data/logs"
 PORT=3000 NODE_ENV=production APP_ROOT="$APP_DIR" SSCMA_DIR="$SSCMA_DIR" SSCMA_PYTHON="$PYTHON_BIN" \
-  VELA_PATH="$VELA_PATH" MPLBACKEND="Agg" \
+  TF_EXPORT_PYTHON="$TF_EXPORT_PYTHON" VELA_PATH="$VELA_PATH" MPLBACKEND="Agg" \
   WORKSPACE_MODELS_DIR="$APP_DIR/workspace_models" ARDUINO_CLI_PATH="$ARDUINO_CLI_PATH" \
   npx tsx server.ts > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!

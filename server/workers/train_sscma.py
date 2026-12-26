@@ -20,16 +20,22 @@ def emit(event_type: str, **payload):
     print(json.dumps({"event": event_type, **payload}), flush=True)
 
 
-def build_subprocess_env() -> dict[str, str]:
+def build_subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["MPLBACKEND"] = "Agg"
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
-def stream_subprocess(cmd: list[str], cwd: Path) -> tuple[int, list[str]]:
+def stream_subprocess(
+    cmd: list[str],
+    cwd: Path,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, list[str]]:
     """Run subprocess with real-time line-by-line log streaming so Colab/UI never stalls silently."""
     proc = subprocess.Popen(
         cmd,
@@ -40,7 +46,7 @@ def stream_subprocess(cmd: list[str], cwd: Path) -> tuple[int, list[str]]:
         encoding="utf-8",
         errors="replace",
         bufsize=1,
-        env=build_subprocess_env(),
+        env=build_subprocess_env(extra_env),
     )
     lines: list[str] = []
     assert proc.stdout is not None
@@ -339,7 +345,9 @@ if 'default_hooks' in locals() and isinstance(default_hooks, dict):
         default_hooks['param_scheduler']['max_epochs'] = {epochs}
 
 if 'log_processor' in locals() and isinstance(log_processor, dict):
-    log_processor['window_size'] = 1
+    _gv_iters_per_ep = max(1, ({train_count} + {effective_batch} - 1) // {effective_batch})
+    log_processor['window_size'] = max(1, min(50, _gv_iters_per_ep))
+    del _gv_iters_per_ep
 
 if 'train_cfg' in locals() and isinstance(train_cfg, dict):
     train_cfg['by_epoch'] = True
@@ -676,17 +684,159 @@ def main():
             else:
                 emit("log", message=f"[WARN] Recovery fine-tune exited {rec_rc}; exporting pruned checkpoint directly.")
 
-        # Remove stale calibration cache in sscma_dir so current imgsz & dataset images are sampled cleanly
-        calib_cache = sscma_dir / "calibration_image_sample_data_20x128x128x3_float32.npy"
-        if calib_cache.exists():
+        def resolve_tf_export_python() -> Path:
+            candidates: list[Path] = []
+            env_py = os.environ.get("TF_EXPORT_PYTHON", "").strip()
+            if env_py:
+                candidates.append(Path(env_py))
+            app_roots: list[Path] = [Path(__file__).resolve().parents[2]]
+            env_app_root = os.environ.get("APP_ROOT", "").strip()
+            if env_app_root:
+                app_roots.append(Path(env_app_root))
+            for root in app_roots:
+                if os.name == "nt":
+                    candidates.append(root / ".venv-tf-export" / "Scripts" / "python.exe")
+                else:
+                    candidates.append(root / ".venv-tf-export" / "bin" / "python")
+            if os.name != "nt":
+                candidates.append(Path("/content/venv_tf_export/bin/python"))
+            seen: set[str] = set()
+            for cand in candidates:
+                key = str(cand)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if cand.exists() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                    probe = subprocess.run(
+                        [str(cand), "-c", "import tensorflow, onnx2tf"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30,
+                    )
+                    if probe.returncode == 0:
+                        return cand
+            setup_hint = (
+                "Re-run setup-windows.ps1 (Step 6) to create .venv-tf-export"
+                if os.name == "nt"
+                else "Re-run ./colab_setup.sh --setup-only (or Colab Cell 3) to create venv_tf_export"
+            )
+            raise RuntimeError(
+                f"Isolated tf_converter export environment (tensorflow + onnx2tf) not found. "
+                f"{setup_hint}, or set TF_EXPORT_PYTHON in .env."
+            )
+
+        def run_onnx2tf_via_tf_converter(
+            tf_py: Path,
+            onnx_path: Path,
+            tf_out_dir: Path,
+            int8_mode: bool,
+            calib_dir: Path | None,
+            imgsz: int,
+        ) -> tuple[int, list[str]]:
+            tf_out_dir.mkdir(parents=True, exist_ok=True)
+            helper_script = tf_out_dir / "_run_tf_converter.py"
+            helper_code = f"""
+import glob, os
+from pathlib import Path
+import numpy as np
+import onnx
+from onnx2tf import onnx2tf
+
+onnx_path = Path({json.dumps(str(onnx_path))})
+out_dir = Path({json.dumps(str(tf_out_dir))})
+int8_mode = {repr(bool(int8_mode))}
+calib_dir = {json.dumps(str(calib_dir)) if calib_dir else "None"}
+imgsz = {int(imgsz)}
+
+model = onnx.load(str(onnx_path))
+input_name = model.graph.input[0].name
+print(f"[tf_converter] ONNX input: {{input_name}} | int8={{int8_mode}} | imgsz={{imgsz}}")
+
+kwargs = dict(
+    input_onnx_file_path=str(onnx_path),
+    output_folder_path=str(out_dir),
+    tflite_backend="tf_converter",
+    batch_size=1,
+    output_signaturedefs=True,
+    verbosity="warn",
+)
+
+calib_npy = None
+if int8_mode:
+    import cv2
+    exts = ("*.jpg", "*.jpeg", "*.png", "*.bmp", "*.webp")
+    imgs = []
+    if calib_dir:
+        for ext in exts:
+            imgs.extend(sorted(glob.glob(os.path.join(calib_dir, ext))))
+    imgs = imgs[:60]
+    if not imgs:
+        raise RuntimeError(f"No calibration images found in {{calib_dir}} for INT8 quantization.")
+    batch = []
+    for p in imgs:
+        im = cv2.imread(p)
+        if im is None:
+            continue
+        im = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
+        im = cv2.resize(im, (imgsz, imgsz), interpolation=cv2.INTER_LINEAR)
+        batch.append(im.astype(np.float32) / 255.0)
+    if not batch:
+        raise RuntimeError("Failed to decode any calibration images for INT8 quantization.")
+    calib_arr = np.stack(batch, axis=0)
+    calib_npy = out_dir / "_calib_nhwc.npy"
+    np.save(str(calib_npy), calib_arr)
+    print(f"[tf_converter] Calibration array saved: shape={{calib_arr.shape}} range=({{calib_arr.min():.3f}}, {{calib_arr.max():.3f}})")
+    kwargs.update(
+        output_integer_quantized_tflite=True,
+        quant_type="per-tensor",
+        input_quant_dtype="int8",
+        output_quant_dtype="int8",
+        custom_input_op_name_np_data_path=[
+            [input_name, str(calib_npy), [[[0.0]]], [[[1.0]]]]
+        ],
+    )
+
+try:
+    onnx2tf.convert(**kwargs)
+finally:
+    if calib_npy and calib_npy.exists():
+        try:
+            calib_npy.unlink()
+        except Exception:
+            pass
+
+if int8_mode:
+    matches = sorted(out_dir.glob("*_full_integer_quant.tflite"), key=lambda p: p.stat().st_mtime)
+    if not matches:
+        raise RuntimeError("onnx2tf (tf_converter) did not emit *_full_integer_quant.tflite")
+    tfl = matches[-1]
+    try:
+        from ai_edge_litert.interpreter import Interpreter
+        it = Interpreter(model_path=str(tfl))
+        it.allocate_tensors()
+        inp = it.get_input_details()[0]
+        out = it.get_output_details()[0]
+        print(f"[tf_converter] Verified INT8 TFLite: {{tfl.name}} | in={{inp['dtype'].__name__}} {{inp['shape'].tolist()}} q={{inp['quantization']}} | out={{out['dtype'].__name__}} {{out['shape'].tolist()}} q={{out['quantization']}}")
+    except Exception as verify_exc:
+        print(f"[tf_converter] WARN: Interpreter verification skipped: {{verify_exc}}")
+"""
+            helper_script.write_text(helper_code, encoding="utf-8")
+            tf_bin_dir = str(tf_py.parent)
+            cur_path = os.environ.get("PATH", "")
+            extra_env = {"PATH": f"{tf_bin_dir}{os.pathsep}{cur_path}" if cur_path else tf_bin_dir}
             try:
-                calib_cache.unlink()
-            except Exception:
-                pass
+                return stream_subprocess([str(tf_py), str(helper_script)], tf_out_dir, extra_env=extra_env)
+            finally:
+                try:
+                    helper_script.unlink()
+                except Exception:
+                    pass
+
+        tf_export_py = resolve_tf_export_python()
 
         if not args.int8:
             stage = "STAGE 4/5: ONNX & Float32 TFLite"
-            emit("log", message=f"[{stage}] Running ModelAssistant tools/export.py (ONNX -> Float32 TFLite)...")
+            emit("log", message=f"[{stage}] Running ModelAssistant tools/export.py (ONNX -> tf_converter Float32 TFLite)...")
             exp_cmd = [
                 sys.executable,
                 str(sscma_dir / "tools" / "export.py"),
@@ -713,15 +863,14 @@ def main():
                 raise RuntimeError("ModelAssistant tools/export.py produced no .onnx file.")
             onnx_path = onnx_files[-1]
 
-            from onnx2tf import onnx2tf  # type: ignore
-
-            onnx2tf.convert(
-                str(onnx_path),
-                output_folder_path=str(output_dir),
-                batch_size=1,
-                output_signaturedefs=True,
-                verbosity="warn",
+            conv_rc, conv_lines = run_onnx2tf_via_tf_converter(
+                tf_export_py, onnx_path, output_dir, int8_mode=False, calib_dir=None, imgsz=args.imgsz
             )
+            if conv_rc != 0:
+                last_subprocess_lines = conv_lines[-150:]
+                summary = extract_error_summary(last_subprocess_lines)
+                detail = f" Root cause: {summary}" if summary else ""
+                raise RuntimeError(f"onnx2tf (tf_converter float32) failed with exit code {conv_rc}.{detail}")
             float32_tflites = [
                 p for p in sorted(output_dir.rglob("*.tflite"), key=lambda p: p.stat().st_mtime)
                 if "float32" in p.name and "_vela" not in p.name
@@ -752,36 +901,88 @@ def main():
         emit("status", status="compiling_vela")
         emit(
             "log",
-            message=f"[{stage}] Running ModelAssistant tools/export.py --format vela (ONNX -> INT8 TFLite -> Himax HX6538 Ethos-U55)...",
+            message=f"[{stage}] Exporting ONNX -> INT8 TFLite via onnx2tf tf_converter ({tf_export_py}) -> Himax HX6538 Ethos-U55 Vela...",
         )
-        export_cmd = [
+        onnx_cmd = [
             sys.executable,
             str(sscma_dir / "tools" / "export.py"),
             str(derived_cfg),
             str(ckpt_to_export),
             "--format",
-            "vela",
+            "onnx",
             "--img-size",
             str(args.imgsz),
             str(args.imgsz),
-            "--image_path",
-            str(work_dir / "train"),
             "--simplify",
             "--work-dir",
             str(output_dir),
         ]
-        exp_rc, exp_lines = stream_subprocess(export_cmd, sscma_dir)
-        if calib_cache.exists():
-            try:
-                calib_cache.unlink()
-            except Exception:
-                pass
-        combined_out = "\n".join(exp_lines)
+        onnx_rc, onnx_lines = stream_subprocess(onnx_cmd, sscma_dir)
+        if onnx_rc != 0:
+            last_subprocess_lines = onnx_lines[-150:]
+            summary = extract_error_summary(last_subprocess_lines)
+            detail = f" Root cause: {summary}" if summary else ""
+            raise RuntimeError(f"ModelAssistant tools/export.py (--format onnx) failed with exit code {onnx_rc}.{detail}")
+
+        onnx_files = sorted(output_dir.glob("*.onnx"), key=lambda p: p.stat().st_mtime)
+        if not onnx_files:
+            raise RuntimeError("ModelAssistant tools/export.py produced no .onnx file.")
+        onnx_path = onnx_files[-1]
+
+        tf_out_dir = output_dir / "tf_converter_export"
+        conv_rc, conv_lines = run_onnx2tf_via_tf_converter(
+            tf_export_py,
+            onnx_path,
+            tf_out_dir,
+            int8_mode=True,
+            calib_dir=work_dir / "train",
+            imgsz=args.imgsz,
+        )
+        if conv_rc != 0:
+            last_subprocess_lines = conv_lines[-150:]
+            summary = extract_error_summary(last_subprocess_lines)
+            detail = f" Root cause: {summary}" if summary else ""
+            raise RuntimeError(f"onnx2tf (tf_converter INT8) failed with exit code {conv_rc}.{detail}")
+
+        int8_candidates = sorted(
+            tf_out_dir.glob("*_full_integer_quant.tflite"),
+            key=lambda p: p.stat().st_mtime,
+        )
+        if not int8_candidates:
+            raise RuntimeError("onnx2tf (tf_converter) did not emit *_full_integer_quant.tflite.")
+        int8_tflite = int8_candidates[-1]
+
+        vela_bin = os.environ.get("VELA_PATH", "").strip() or shutil.which("vela")
+        if not vela_bin:
+            sibling_vela = Path(sys.executable).parent / ("vela.exe" if os.name == "nt" else "vela")
+            if sibling_vela.exists():
+                vela_bin = str(sibling_vela)
+        if not vela_bin:
+            raise RuntimeError("Ethos-U Vela compiler binary ('vela') not found on PATH or VELA_PATH.")
+
+        vela_cmd = [
+            vela_bin,
+            "--accelerator-config",
+            "ethos-u55-64",
+            "--optimise",
+            "Performance",
+            "--config",
+            str(sscma_dir / "tools" / "vela_config.ini"),
+            "--memory-mode",
+            "My_Mem_Mode_Parent",
+            "--system-config",
+            "My_Sys_Cfg",
+            "--output-dir",
+            str(output_dir),
+            str(int8_tflite),
+        ]
+        exp_rc, exp_lines = stream_subprocess(vela_cmd, sscma_dir)
+        combined_out = "\n".join(onnx_lines + conv_lines + exp_lines)
         if exp_rc != 0:
             last_subprocess_lines = exp_lines[-150:]
             summary = extract_error_summary(last_subprocess_lines)
             detail = f" Root cause: {summary}" if summary else ""
-            raise RuntimeError(f"ModelAssistant tools/export.py (--format vela) failed with exit code {exp_rc}.{detail}")
+            raise RuntimeError(f"Ethos-U Vela compiler failed with exit code {exp_rc}.{detail}")
 
         sram_kb = None
         sram_match = re.search(r"Total SRAM used\s+([0-9.]+)\s*KiB", combined_out, re.IGNORECASE)

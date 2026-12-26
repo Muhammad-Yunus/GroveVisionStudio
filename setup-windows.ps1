@@ -867,18 +867,27 @@ void loop() {}
                 Write-Log -Level 'WARN' -Message "Python 3.12 is recommended for onnx2tf>=2.5.0; found $($pyInfo.Version)."
             }
 
-            $sscmaDir = Join-Path $AppDir '.tools\ModelAssistant'
-            $venvDir  = Join-Path $AppDir '.venv-sscma'
-            $venvPy   = Join-Path $venvDir 'Scripts\python.exe'
-            $venvVela = Join-Path $venvDir 'Scripts\vela.exe'
+            $sscmaDir  = Join-Path $AppDir '.tools\ModelAssistant'
+            $venvDir   = Join-Path $AppDir '.venv-sscma'
+            $venvPy    = Join-Path $venvDir 'Scripts\python.exe'
+            $venvVela  = Join-Path $venvDir 'Scripts\vela.exe'
+            $tfVenvDir = Join-Path $AppDir '.venv-tf-export'
+            $tfVenvPy  = Join-Path $tfVenvDir 'Scripts\python.exe'
 
-            $mlReady = (Test-Path (Join-Path $sscmaDir 'tools\train.py')) -and (Test-Path $venvPy) -and (Test-Path $venvVela)
+            $sscmaReady = (Test-Path (Join-Path $sscmaDir 'tools\train.py')) -and (Test-Path $venvPy) -and (Test-Path $venvVela)
+            $tfReady    = $false
+            if (Test-Path $tfVenvPy) {
+                $tfProbe = Invoke-LoggedCommand -FilePath $tfVenvPy -Arguments @('-c', "import inspect, tensorflow, onnx2tf; assert 'tflite_backend' in inspect.signature(onnx2tf.convert).parameters") -AllowFailure -QuietOutput
+                $tfReady = $tfProbe.Success
+            }
+            $mlReady = $sscmaReady -and $tfReady
+
             if ($mlReady) {
-                Write-Log -Level 'OK' -Message "Existing SSCMA venv & Vela detected at: $venvDir"
+                Write-Log -Level 'OK' -Message "Existing SSCMA venv (.venv-sscma) & TF Export venv (.venv-tf-export) detected."
             } elseif (Confirm-Install `
-                -ItemName 'Local SSCMA + Arm Ethos-U Vela Environment (.venv-sscma)' `
-                -Reason 'Optional heavy download (~2-4 GB): clones Seeed-Studio/ModelAssistant and installs PyTorch, onnx2tf, and ethos-u-vela inside an isolated venv.' `
-                -Method "git clone ModelAssistant -> .tools\ModelAssistant + pip install inside .venv-sscma") {
+                -ItemName 'Local SSCMA + TF Export (tf_converter) + Ethos-U Vela (.venv-sscma & .venv-tf-export)' `
+                -Reason 'Optional heavy download (~3-5 GB): isolates PyTorch + Vela 4.2.0 in .venv-sscma and TensorFlow + onnx2tf 2.6.8 (tf_converter) in .venv-tf-export (prevents flatbuffers conflict and flatbuffer_direct bugs on Grove Vision AI V2).' `
+                -Method "git clone ModelAssistant -> .tools\ModelAssistant + isolated .venv-sscma & .venv-tf-export") {
 
                 if (-not (Test-CommandAvailable 'git')) {
                     throw 'Git is required to clone Seeed-Studio/ModelAssistant. Re-run and allow Git installation.'
@@ -900,25 +909,47 @@ void loop() {}
                 }
 
                 $env:PIP_DISABLE_PIP_VERSION_CHECK = '1'
-                Write-Log -Level 'INFO' -Message 'Installing Python ML packages (PyTorch, onnx2tf, ethos-u-vela, ~2-4 GB). Streaming live output below...'
-                Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'pip', 'install', '--upgrade', 'pip', 'setuptools', 'wheel', 'packaging', 'pyserial') -Retries 2 | Out-Null
+                Write-Log -Level 'INFO' -Message 'Configuring .venv-sscma (PyTorch, ModelAssistant, Ethos-U Vela 4.2.0). Cleaning any legacy flatbuffer_direct packages...'
+                Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'pip', 'install', '--upgrade', 'pip', 'setuptools==81.0.0', 'wheel', 'packaging', 'pyserial') -Retries 2 | Out-Null
                 Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'pip', 'install', '--prefer-binary', '--upgrade-strategy', 'only-if-needed', '-r', (Join-Path $sscmaDir 'requirements.txt')) -Retries 2 | Out-Null
+                # Remove legacy onnx2tf / flatbuffer_direct packages from .venv-sscma so flatbuffers==24.3.25 stays clean for Vela 4.2.0
+                Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'pip', 'uninstall', '-y', 'onnx2tf', 'ai-edge-litert', 'onnx-graphsurgeon', 'sng4onnx', 'sne4onnx', 'onnxoptimizer') -AllowFailure -QuietOutput | Out-Null
                 Invoke-LoggedCommand -FilePath $venvPy -Arguments @(
                     '-m', 'pip', 'install', '--prefer-binary', '--upgrade-strategy', 'only-if-needed',
-                    'numpy>=1.23.0,<2.3.0', 'ethos-u-vela>=4.2.0,<=5.1.0',
-                    'six', 'onnx2tf>=2.5.0,<=2.6.8', 'onnx-graphsurgeon', 'sng4onnx', 'sne4onnx', 'onnxoptimizer', 'ai-edge-litert', 'flatbuffers'
+                    'numpy>=1.23.0,<2.3.0', 'ethos-u-vela==4.2.0', 'flatbuffers==24.3.25', 'six', 'onnx', 'onnxsim'
                 ) -Retries 2 | Out-Null
                 Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'pip', 'install', '-e', $sscmaDir, '--no-deps') -AllowFailure | Out-Null
-                $mlReady = (Test-Path $venvPy) -and (Test-Path $venvVela)
+
+                if (-not (Test-Path $tfVenvPy)) {
+                    Invoke-LoggedCommand -FilePath $pyInfo.Exe -Arguments @('-m', 'venv', $tfVenvDir) | Out-Null
+                    Record-ManifestItem -Id 'dir:.venv-tf-export' -Kind 'dir' -Name 'Isolated TF Export Python venv (.venv-tf-export)' -Target $tfVenvDir
+                }
+
+                Write-Log -Level 'INFO' -Message 'Configuring .venv-tf-export (TensorFlow + onnx2tf 2.6.8 tf_converter backend). Streaming live output below...'
+                Invoke-LoggedCommand -FilePath $tfVenvPy -Arguments @('-m', 'pip', 'install', '--upgrade', 'pip', 'setuptools==81.0.0', 'wheel', 'packaging') -Retries 2 | Out-Null
+                Invoke-LoggedCommand -FilePath $tfVenvPy -Arguments @(
+                    '-m', 'pip', 'install', '--prefer-binary', '--upgrade-strategy', 'only-if-needed',
+                    'tensorflow', 'tf-keras', 'onnx2tf==2.6.8', 'onnx', 'onnxruntime',
+                    'onnx-graphsurgeon', 'sng4onnx', 'sne4onnx', 'onnxoptimizer', 'onnxsim', 'ai-edge-litert', 'opencv-python-headless'
+                ) -Retries 2 | Out-Null
+
+                $tfVerify = Invoke-LoggedCommand -FilePath $tfVenvPy -Arguments @(
+                    '-c', "import inspect, tensorflow as tf, onnx, onnxsim, onnx2tf, ai_edge_litert, tf_keras; assert 'tflite_backend' in inspect.signature(onnx2tf.convert).parameters; print(f'tf={tf.__version__}, onnx2tf={onnx2tf.__version__}')"
+                ) -QuietOutput
+                Write-Log -Level 'OK' -Message "Isolated tf_converter venv verified: $($tfVerify.Stdout.Trim())"
+
+                $mlReady = (Test-Path $venvPy) -and (Test-Path $venvVela) -and (Test-Path $tfVenvPy)
             }
 
             if ($mlReady) {
                 Invoke-LoggedCommand -FilePath $venvPy -Arguments @('-m', 'py_compile', (Join-Path $AppDir 'server\workers\train_sscma.py')) -QuietOutput | Out-Null
                 $velaVer = (Invoke-LoggedCommand -FilePath $venvVela -Arguments @('--version') -AllowFailure -QuietOutput).Stdout.Trim()
-                Write-Log -Level 'OK' -Message "Python worker & Vela verified: $velaVer"
+                Write-Log -Level 'OK' -Message "Python worker, tf_converter venv & Vela verified: $velaVer"
                 Set-EnvVarIfMissingOrLinuxDefault -EnvPath $envPath -Key 'SSCMA_DIR' -Value $sscmaDir
                 Set-EnvVarIfMissingOrLinuxDefault -EnvPath $envPath -Key 'SSCMA_PYTHON' -Value $venvPy
-                Add-StepResult -Component 'Python ML (SSCMA + Vela)' -Status 'OK' -Details "venv OK | vela=$velaVer"
+                Set-EnvVarIfMissingOrLinuxDefault -EnvPath $envPath -Key 'TF_EXPORT_PYTHON' -Value $tfVenvPy
+                Set-EnvVarIfMissingOrLinuxDefault -EnvPath $envPath -Key 'VELA_PATH' -Value $venvVela
+                Add-StepResult -Component 'Python ML (SSCMA + Vela)' -Status 'OK' -Details "tf_converter OK | vela=$velaVer"
             } else {
                 Add-StepResult -Component 'Python ML (SSCMA + Vela)' -Status 'SKIPPED' -Details 'User declined (can use Colab T4)'
             }
