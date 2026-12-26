@@ -33,6 +33,7 @@ import {
   Redo2,
   History,
   ChevronDown,
+  ChevronRight,
   Zap,
   Lock,
   FolderOpen,
@@ -182,6 +183,11 @@ export default function App() {
   const [saveAsReason, setSaveAsReason] = useState<string>('');
   const [saveAsPendingAction, setSaveAsPendingAction] = useState<'compile' | 'deploy' | 'flash' | null>(null);
   const [saveAsReturnToProjectId, setSaveAsReturnToProjectId] = useState<string>(DEFAULT_PROJECT_ID);
+  const [filePresetsSubOpen, setFilePresetsSubOpen] = useState<boolean>(false);
+  const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState<string>('');
+  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
+  const [projectActionBusy, setProjectActionBusy] = useState<boolean>(false);
 
   const hasManualCodeEditRef = useRef(false);
   const applyGeneratedIno = useCallback((code: string) => {
@@ -1023,6 +1029,97 @@ export default function App() {
       appendLog('system', `Opened saved project "${p.name}".`, 'info');
     } catch (err) {
       appendLog('system', (err as Error).message, 'error');
+    }
+  };
+
+  const handleRenameProject = async (targetId: string, rawName: string) => {
+    const trimmed = rawName.trim().slice(0, 120);
+    if (!trimmed) {
+      setRenamingProjectId(null);
+      return;
+    }
+    setProjectActionBusy(true);
+    try {
+      let record: ProjectRecord | null = null;
+      if (!isPresetMode && targetId === activeProjectId) {
+        record = {
+          id: activeProjectId,
+          name: trimmed,
+          preset,
+          hardwareConfig,
+          nodeGraph: graph,
+          generatedIno: inoCode,
+          updatedAt: new Date().toISOString(),
+        };
+      } else {
+        const getResp = await fetch(`/api/projects/${encodeURIComponent(targetId)}`);
+        if (!getResp.ok) throw new Error('Failed to load project for rename.');
+        const getData = (await getResp.json()) as { project: ProjectRecord };
+        record = { ...getData.project, name: trimmed };
+      }
+
+      const resp = await fetch(`/api/projects/${encodeURIComponent(targetId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: record.name,
+          preset: record.preset,
+          hardwareConfig: record.hardwareConfig,
+          nodeGraph: record.nodeGraph,
+          generatedIno: record.generatedIno,
+        }),
+      });
+      if (!resp.ok) throw new Error('Failed to rename project.');
+      const data = (await resp.json()) as { project: ProjectRecord };
+      setSavedProjects((prev) =>
+        prev.map((p) => (p.id === data.project.id ? data.project : p)),
+      );
+      if (targetId === activeProjectId) {
+        setProjectName(data.project.name);
+      }
+      setRenamingProjectId(null);
+      appendLog('system', `Renamed project to "${data.project.name}".`, 'success');
+    } catch (err) {
+      appendLog('system', (err as Error).message, 'error');
+    } finally {
+      setProjectActionBusy(false);
+    }
+  };
+
+  const handleDeleteProject = async (targetId: string) => {
+    const target = savedProjects.find((p) => p.id === targetId);
+    setProjectActionBusy(true);
+    try {
+      const resp = await fetch(`/api/projects/${encodeURIComponent(targetId)}`, {
+        method: 'DELETE',
+      });
+      if (!resp.ok) throw new Error('Failed to delete project.');
+      const remaining = savedProjects.filter((p) => p.id !== targetId);
+      setSavedProjects(remaining);
+      setDeletingProjectId(null);
+      setRenamingProjectId((cur) => (cur === targetId ? null : cur));
+      appendLog('system', `Deleted project "${target?.name || targetId}".`, 'info');
+
+      if (saveAsReturnToProjectId === targetId) {
+        setSaveAsReturnToProjectId(remaining[0]?.id || DEFAULT_PROJECT_ID);
+      }
+
+      if (!isPresetMode && activeProjectId === targetId) {
+        if (remaining.length > 0) {
+          await handleOpenSavedProject(remaining[0].id);
+        } else {
+          try {
+            localStorage.removeItem(ACTIVE_PROJECT_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+          handleSelectPreset('YOLO-Swift');
+        }
+      }
+    } catch (err) {
+      appendLog('system', (err as Error).message, 'error');
+    } finally {
+      setProjectActionBusy(false);
     }
   };
 
@@ -2462,11 +2559,6 @@ export default function App() {
                     icon: <FileArchive className="w-3.5 h-3.5 shrink-0" />,
                     action: () => void handleExportProjectZip(),
                   },
-                  {
-                    label: 'Open Example: YOLO-Swift',
-                    icon: <RotateCcw className="w-3.5 h-3.5 shrink-0" />,
-                    action: () => handleSelectPreset('YOLO-Swift'),
-                  },
                 ],
               },
               {
@@ -2544,7 +2636,11 @@ export default function App() {
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setOpenMenu(openMenu === menu.id ? null : menu.id);
+                    const next = openMenu === menu.id ? null : menu.id;
+                    setOpenMenu(next);
+                    setFilePresetsSubOpen(false);
+                    setRenamingProjectId(null);
+                    setDeletingProjectId(null);
                   }}
                   className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/15 transition-colors whitespace-nowrap"
                 >
@@ -2552,13 +2648,17 @@ export default function App() {
                   <span>{menu.label}</span>
                 </button>
                 {openMenu === menu.id && (
-                  <div className="absolute left-0 top-full mt-1 w-64 bg-white border border-[#E1DFDD] rounded shadow-lg py-1 z-50">
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute left-0 top-full mt-1 w-64 bg-white border border-[#E1DFDD] rounded shadow-lg py-1 z-50"
+                  >
                     {menu.items.map((item) => (
                       <button
                         key={item.label}
                         type="button"
                         onClick={() => {
                           setOpenMenu(null);
+                          setFilePresetsSubOpen(false);
                           item.action();
                         }}
                         className="group w-full flex items-center gap-2 text-left px-3 py-1.5 text-[12px] text-[#201F1E] hover:bg-[#EFF6FC] hover:text-[#005A9E] whitespace-nowrap"
@@ -2569,40 +2669,67 @@ export default function App() {
                         <span>{item.label}</span>
                       </button>
                     ))}
-                    {menu.id === 'file' && savedProjects.length > 0 && (
+                    {menu.id === 'file' && (
                       <>
                         <div className="my-1 border-t border-[#EDEBE9]" />
-                        <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-[#605E5C]">
-                          Saved Projects ({savedProjects.length})
-                        </div>
-                        <div className="max-h-56 overflow-y-auto">
-                          {savedProjects.map((p) => {
-                            const isActive = !isPresetMode && p.id === activeProjectId;
-                            return (
-                              <button
-                                key={p.id}
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenu(null);
-                                  void handleOpenSavedProject(p.id);
-                                }}
-                                className={`group w-full flex items-center gap-2 text-left px-3 py-1.5 text-[12px] hover:bg-[#EFF6FC] hover:text-[#005A9E] ${
-                                  isActive
-                                    ? 'bg-[#EFF6FC]/60 text-[#005A9E] font-medium'
-                                    : 'text-[#201F1E]'
+                        <div
+                          className="relative"
+                          onMouseEnter={() => setFilePresetsSubOpen(true)}
+                          onMouseLeave={() => setFilePresetsSubOpen(false)}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setFilePresetsSubOpen((prev) => !prev)}
+                            className={`group w-full flex items-center justify-between gap-2 text-left px-3 py-1.5 text-[12px] hover:bg-[#EFF6FC] hover:text-[#005A9E] whitespace-nowrap ${
+                              filePresetsSubOpen ? 'bg-[#EFF6FC] text-[#005A9E]' : 'text-[#201F1E]'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2">
+                              <RotateCcw
+                                className={`w-3.5 h-3.5 shrink-0 ${
+                                  filePresetsSubOpen ? 'text-[#005A9E]' : 'text-[#605E5C] group-hover:text-[#005A9E]'
                                 }`}
-                              >
-                                <span className="w-3.5 shrink-0 text-[#0078D4]">
-                                  {isActive ? (
-                                    <Check className="w-3.5 h-3.5" />
-                                  ) : (
-                                    <FolderOpen className="w-3.5 h-3.5 text-[#605E5C] group-hover:text-[#005A9E]" />
-                                  )}
-                                </span>
-                                <span className="truncate">{p.name}</span>
-                              </button>
-                            );
-                          })}
+                              />
+                              <span>Presets</span>
+                            </span>
+                            <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-70" />
+                          </button>
+
+                          {filePresetsSubOpen && (
+                            <div className="absolute left-full top-0 ml-0.5 w-64 bg-white border border-[#E1DFDD] rounded shadow-lg py-1 z-50">
+                              <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-[#605E5C]">
+                                Example Presets (Read-Only)
+                              </div>
+                              {PRESET_NAMES.map((p) => {
+                                const isActivePreset = isPresetMode && activePresetName === p;
+                                return (
+                                  <button
+                                    key={p}
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenMenu(null);
+                                      setFilePresetsSubOpen(false);
+                                      handleSelectPreset(p);
+                                    }}
+                                    className={`w-full flex items-center gap-2 text-left px-3 py-1.5 text-[12px] hover:bg-[#EFF6FC] hover:text-[#005A9E] ${
+                                      isActivePreset
+                                        ? 'bg-[#FFF9E6] text-[#7A5300] font-medium'
+                                        : 'text-[#201F1E]'
+                                    }`}
+                                  >
+                                    <span className="w-3.5 shrink-0">
+                                      {isActivePreset ? (
+                                        <Check className="w-3.5 h-3.5 text-[#7A5300]" />
+                                      ) : (
+                                        <Lock className="w-3 h-3 text-[#8A8886]" />
+                                      )}
+                                    </span>
+                                    <span className="truncate">{p}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       </>
                     )}
@@ -2644,29 +2771,217 @@ export default function App() {
 
         {/* Right: Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <select
-            value={isPresetMode ? activePresetName : ''}
-            onChange={(e) => {
-              const val = e.target.value;
-              if (val) handleSelectPreset(val);
-            }}
-            aria-label="Preset example selector"
-            title="Open a read-only example preset (never overwrites your saved projects)"
-            className={`hidden lg:block max-w-[205px] truncate px-2 py-1 rounded border text-[12px] focus:bg-white focus:text-[#201F1E] focus:outline-none ${
-              isPresetMode
-                ? 'border-[#FFE599] bg-[#FFF4CE] text-[#7A5300] font-medium'
-                : 'border-white/25 bg-white/15 text-white hover:bg-white/20'
-            }`}
-          >
-            <option value="" disabled className="text-[#605E5C] bg-white">
-              Examples (Presets)...
-            </option>
-            {PRESET_NAMES.map((p) => (
-              <option key={p} value={p} className="text-[#201F1E] bg-white">
-                Example: {p}
-              </option>
-            ))}
-          </select>
+          {/* Active Project Dropdown (switch, rename, delete, Save As) */}
+          <div className="relative hidden lg:block">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                const next = openMenu === 'projects' ? null : 'projects';
+                setOpenMenu(next);
+                setFilePresetsSubOpen(false);
+                setRenamingProjectId(null);
+                setDeletingProjectId(null);
+              }}
+              title={
+                isPresetMode
+                  ? `Read-Only Preset: ${activePresetName} — click to switch saved project`
+                  : `Active Project: ${projectName} — click to switch, rename, or delete`
+              }
+              className={`flex items-center gap-1.5 max-w-[220px] px-2.5 py-1 rounded border text-[12px] transition-colors ${
+                isPresetMode
+                  ? 'border-[#FFE599] bg-[#FFF4CE] text-[#7A5300] font-medium hover:bg-[#FFECAD]'
+                  : 'border-white/25 bg-white/15 text-white hover:bg-white/25'
+              }`}
+            >
+              {isPresetMode ? (
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Folder className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="truncate">{isPresetMode ? activePresetName : projectName}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 shrink-0 opacity-80 transition-transform ${
+                  openMenu === 'projects' ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {openMenu === 'projects' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-0 top-full mt-1 w-80 bg-white border border-[#E1DFDD] rounded shadow-xl z-50 overflow-hidden text-[#201F1E]"
+              >
+                <div className="flex items-center justify-between px-3 py-2 bg-[#FAF9F8] border-b border-[#E1DFDD]">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-[#605E5C]">
+                    Projects ({savedProjects.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      setRenamingProjectId(null);
+                      setDeletingProjectId(null);
+                      openSaveAsModal(null);
+                    }}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[11px] font-medium"
+                  >
+                    <CopyPlus className="w-3 h-3" />
+                    <span>Save As</span>
+                  </button>
+                </div>
+
+                <div className="max-h-64 overflow-y-auto divide-y divide-[#F3F2F1]">
+                  {savedProjects.length === 0 ? (
+                    <div className="px-3 py-4 text-center text-[11px] text-[#605E5C]">
+                      No saved projects yet. Click <strong>Save As</strong> to create one.
+                    </div>
+                  ) : (
+                    savedProjects.map((p) => {
+                      const isActive = !isPresetMode && p.id === activeProjectId;
+                      const isRenaming = renamingProjectId === p.id;
+                      const isDeleting = deletingProjectId === p.id;
+
+                      if (isRenaming) {
+                        return (
+                          <form
+                            key={p.id}
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void handleRenameProject(p.id, renameDraft);
+                            }}
+                            className="flex items-center gap-1 px-2.5 py-1.5 bg-[#EFF6FC]"
+                          >
+                            <input
+                              type="text"
+                              autoFocus
+                              maxLength={120}
+                              disabled={projectActionBusy}
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.stopPropagation();
+                                  setRenamingProjectId(null);
+                                }
+                              }}
+                              className="flex-1 min-w-0 px-2 py-1 rounded border border-[#0078D4] bg-white text-[12px] text-[#201F1E] focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              disabled={projectActionBusy || !renameDraft.trim()}
+                              title="Save new name"
+                              className="p-1 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white disabled:opacity-45"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={projectActionBusy}
+                              onClick={() => setRenamingProjectId(null)}
+                              title="Cancel rename"
+                              className="p-1 rounded border border-[#D2D0CE] bg-white hover:bg-[#EDEBE9] text-[#605E5C]"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </form>
+                        );
+                      }
+
+                      if (isDeleting) {
+                        return (
+                          <div
+                            key={p.id}
+                            className="flex items-center justify-between gap-2 px-3 py-2 bg-[#FDE7E9] text-[11px]"
+                          >
+                            <span className="text-[#A4262C] font-medium truncate">
+                              Delete &ldquo;{p.name}&rdquo;?
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={projectActionBusy}
+                                onClick={() => setDeletingProjectId(null)}
+                                className="px-2 py-0.5 rounded border border-[#D2D0CE] bg-white text-[#323130] hover:bg-[#F3F2F1]"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={projectActionBusy}
+                                onClick={() => void handleDeleteProject(p.id)}
+                                className="px-2 py-0.5 rounded bg-[#A4262C] hover:bg-[#8E1F24] text-white font-medium disabled:opacity-50"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={p.id}
+                          className={`group flex items-center justify-between gap-1 px-2.5 py-1.5 hover:bg-[#EFF6FC] ${
+                            isActive ? 'bg-[#EFF6FC]/65' : ''
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              void handleOpenSavedProject(p.id);
+                            }}
+                            className="flex-1 min-w-0 flex items-center gap-2 text-left text-[12px]"
+                          >
+                            <span className="w-3.5 shrink-0">
+                              {isActive ? (
+                                <Check className="w-3.5 h-3.5 text-[#0078D4]" />
+                              ) : (
+                                <FolderOpen className="w-3.5 h-3.5 text-[#605E5C] group-hover:text-[#005A9E]" />
+                              )}
+                            </span>
+                            <span
+                              className={`truncate ${
+                                isActive ? 'font-semibold text-[#005A9E]' : 'text-[#201F1E]'
+                              }`}
+                            >
+                              {p.name}
+                            </span>
+                          </button>
+                          <div className="flex items-center gap-0.5 opacity-70 group-hover:opacity-100 shrink-0">
+                            <button
+                              type="button"
+                              title="Rename project"
+                              onClick={() => {
+                                setDeletingProjectId(null);
+                                setRenamingProjectId(p.id);
+                                setRenameDraft(p.name);
+                              }}
+                              className="p-1 rounded hover:bg-white text-[#605E5C] hover:text-[#0078D4]"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Delete project"
+                              onClick={() => {
+                                setRenamingProjectId(null);
+                                setDeletingProjectId(p.id);
+                              }}
+                              className="p-1 rounded hover:bg-white text-[#605E5C] hover:text-[#A4262C]"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
 
           <div className="flex items-center gap-0.5">
             <button
@@ -2705,30 +3020,32 @@ export default function App() {
             type="button"
             disabled={savingProject}
             onClick={() => void handleSaveProject()}
+            aria-label={savingProject ? 'Saving' : isPresetMode ? 'Save As Project' : 'Save Project'}
             title={
-              isPresetMode
-                ? 'Presets are read-only — click to Save As Project copy'
-                : hasUnsavedChanges
-                  ? 'Unsaved changes — click to save'
-                  : 'Project saved'
+              savingProject
+                ? 'Saving...'
+                : isPresetMode
+                  ? 'Presets are read-only — click to Save As Project copy'
+                  : hasUnsavedChanges
+                    ? 'Unsaved changes — click to save'
+                    : 'Save Project (saved)'
             }
-            className="relative flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
+            className="relative p-1.5 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-white disabled:opacity-50"
           >
             {isPresetMode ? <CopyPlus className="w-3.5 h-3.5 text-white" /> : <Save className="w-3.5 h-3.5 text-white" />}
-            <span>{savingProject ? 'Saving...' : isPresetMode ? 'Save As...' : 'Save'}</span>
             {!isPresetMode && hasUnsavedChanges && !savingProject && (
-              <span className="w-1.5 h-1.5 rounded-full bg-[#FFE599] shrink-0" />
+              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#FFE599] border border-[#005A9E]" />
             )}
           </button>
 
           <button
             type="button"
             onClick={() => setHistoryModalOpen(true)}
+            aria-label="Version History"
             title="Version History & JSON Backup"
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
+            className="p-1.5 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-white"
           >
             <History className="w-3.5 h-3.5 text-white" />
-            <span>History</span>
           </button>
 
           <button
