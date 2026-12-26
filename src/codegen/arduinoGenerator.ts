@@ -250,7 +250,7 @@ export const NODE_CATALOG: NodeCatalogItem[] = [
     category: 'outputs',
     description: 'Drive buzzer tone() or status LED on detection, line crossing, or ROI dwell',
     defaultParams: {
-      gpioPin: 4,
+      gpioPin: 1,
       useTone: false,
       freqHz: 2400,
       durationMs: 120,
@@ -512,7 +512,7 @@ export function getPresetGraph(presetName: string): {
             position: { x: 820, y: 60 },
             data: {
               ...createNodeDataFromKind('buzzer_led_alert'),
-              params: { gpioPin: 4, useTone: false, freqHz: 2400, triggerOn: 'roi' },
+              params: { gpioPin: 1, useTone: false, freqHz: 2400, triggerOn: 'roi' },
             },
           },
           {
@@ -1292,7 +1292,7 @@ export function validateExecutionGraph(graph: SerializedGraph): {
     } else if (n.data.kind === 'pwm_servo_tracker') {
       claimPin(Number(n.data.params.gpioPin ?? 2), n.data.title);
     } else if (n.data.kind === 'buzzer_led_alert') {
-      claimPin(Number(n.data.params.gpioPin ?? 4), n.data.title);
+      claimPin(Number(n.data.params.gpioPin ?? 1), n.data.title);
     } else if (n.data.kind === 'gpio_trigger') {
       claimPin(Number(n.data.params.gpioPin ?? 3), n.data.title);
     } else if (n.data.kind === 'sd_card_logger') {
@@ -1301,6 +1301,12 @@ export function validateExecutionGraph(graph: SerializedGraph): {
       claimPin(8, 'microSD SPI MISO (D9)');
       claimPin(9, 'microSD SPI MOSI (D10)');
     }
+  }
+  const rstOwners = pinOwners.get(4);
+  if (rstOwners && rstOwners.length > 0) {
+    problems.push(
+      `GPIO 4 (D3) is wired to Grove Vision AI V2's active-low WE2 RST pin (${rstOwners.join(', ')}). Driving it LOW holds Grove Vision V2 in reset — move to GPIO 1 (D0), 2 (D1), or 3 (D2).`,
+    );
   }
   for (const [pin, owners] of pinOwners.entries()) {
     if (owners.length > 1) {
@@ -1978,7 +1984,7 @@ export function generateArduinoSketch(
 
   if (alertNode) {
     lines.push(`// @node ${alertNode.id}`);
-    lines.push(`const int ALERT_PIN = ${safeInt(alertNode.data.params.gpioPin ?? 4, 4, 0, 48)};`);
+    lines.push(`const int ALERT_PIN = ${safeInt(alertNode.data.params.gpioPin ?? 1, 1, 0, 48)};`);
     lines.push(`const bool ALERT_USE_TONE = ${Boolean(alertNode.data.params.useTone ?? false) ? 'true' : 'false'};`);
     lines.push(`const int ALERT_FREQ_HZ = ${safeInt(alertNode.data.params.freqHz ?? 2400, 2400, 50, 20000)};`);
     lines.push(`const unsigned long ALERT_DURATION_MS = ${safeInt(alertNode.data.params.durationMs ?? 120, 120, 20, 10000)};`);

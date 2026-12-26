@@ -238,7 +238,7 @@ export const DeviceDigitalTwin: React.FC<DeviceDigitalTwinProps> = ({
         peripherals.push(`Servo (GPIO${gp})`);
         addGpio(gp, 'LEDC Servo PWM');
       } else if (n.data.kind === 'buzzer_led_alert') {
-        const gp = Number(p.gpioPin ?? 4);
+        const gp = Number(p.gpioPin ?? 1);
         peripherals.push(`Alert (GPIO${gp})`);
         addGpio(gp, 'Buzzer/LED Alert');
       } else if (n.data.kind === 'gpio_trigger') {

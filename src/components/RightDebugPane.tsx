@@ -128,7 +128,7 @@ const XIAO_PIN_OPTIONS: ParamOption[] = [
   { value: 1, label: 'GPIO 1 (D0 / A0)' },
   { value: 2, label: 'GPIO 2 (D1 / A1)' },
   { value: 3, label: 'GPIO 3 (D2 / A2)' },
-  { value: 4, label: 'GPIO 4 (D3 / A3)' },
+  { value: 4, label: 'GPIO 4 (D3 / WE2 RST — avoid!)' },
   { value: 5, label: 'GPIO 5 (D4 / SDA)' },
   { value: 6, label: 'GPIO 6 (D5 / SCL)' },
   { value: 7, label: 'GPIO 7 (D8 / SCK)' },
