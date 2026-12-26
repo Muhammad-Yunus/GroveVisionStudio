@@ -877,7 +877,7 @@ void loop() {}
             $sscmaReady = (Test-Path (Join-Path $sscmaDir 'tools\train.py')) -and (Test-Path $venvPy) -and (Test-Path $venvVela)
             $tfReady    = $false
             if (Test-Path $tfVenvPy) {
-                $tfProbe = Invoke-LoggedCommand -FilePath $tfVenvPy -Arguments @('-c', "import inspect, tensorflow, onnx2tf; assert 'tflite_backend' in inspect.signature(onnx2tf.convert).parameters") -AllowFailure -QuietOutput
+                $tfProbe = Invoke-LoggedCommand -FilePath $tfVenvPy -Arguments @('-c', "import inspect, tensorflow; from onnx2tf import onnx2tf as _o2t_mod; assert 'tflite_backend' in inspect.signature(_o2t_mod.convert).parameters") -AllowFailure -QuietOutput
                 $tfReady = $tfProbe.Success
             }
             $mlReady = $sscmaReady -and $tfReady
@@ -934,7 +934,7 @@ void loop() {}
                 ) -Retries 2 | Out-Null
 
                 $tfVerify = Invoke-LoggedCommand -FilePath $tfVenvPy -Arguments @(
-                    '-c', "import inspect, tensorflow as tf, onnx, onnxsim, onnx2tf, ai_edge_litert, tf_keras; assert 'tflite_backend' in inspect.signature(onnx2tf.convert).parameters; print(f'tf={tf.__version__}, onnx2tf={onnx2tf.__version__}')"
+                    '-c', "import inspect, tensorflow as tf, onnx, onnxsim, onnx2tf, ai_edge_litert, tf_keras; from onnx2tf import onnx2tf as _o2t_mod; params = inspect.signature(_o2t_mod.convert).parameters; assert 'tflite_backend' in params, f'missing tflite_backend in {list(params.keys())[:15]}'; print(f'tf={tf.__version__}, onnx2tf={onnx2tf.__version__}')"
                 ) -QuietOutput
                 Write-Log -Level 'OK' -Message "Isolated tf_converter venv verified: $($tfVerify.Stdout.Trim())"
 

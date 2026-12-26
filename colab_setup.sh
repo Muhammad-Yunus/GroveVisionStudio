@@ -285,8 +285,9 @@ else
 fi
 "$TF_EXPORT_PYTHON" - <<'PYTF'
 import inspect, tensorflow as tf, onnx, onnxsim, onnx2tf, ai_edge_litert, tf_keras
-sig = inspect.signature(onnx2tf.convert)
-assert "tflite_backend" in sig.parameters, "onnx2tf.convert missing tflite_backend parameter"
+from onnx2tf import onnx2tf as _o2t_mod
+sig = inspect.signature(_o2t_mod.convert)
+assert "tflite_backend" in sig.parameters, f"onnx2tf.convert missing tflite_backend parameter (got {list(sig.parameters)[:15]})"
 print(f"  [OK] Isolated tf_converter venv verified: tf={tf.__version__}, onnx2tf={onnx2tf.__version__}")
 PYTF
 export TF_EXPORT_PYTHON
