@@ -34,6 +34,9 @@ import {
   History,
   ChevronDown,
   Zap,
+  Lock,
+  FolderOpen,
+  CopyPlus,
 } from 'lucide-react';
 import { DeviceDigitalTwin } from './components/DeviceDigitalTwin';
 import { NodeFlowEditor } from './components/NodeFlowEditor';
@@ -113,6 +116,17 @@ const groveFluentTheme = createLightTheme(fluentBlueRamp);
 
 const DEFAULT_PROJECT_ID = 'proj_grove_vision_default';
 const DEFAULT_DATASET_ID = 'ds_grove_vision_default';
+const ACTIVE_PROJECT_STORAGE_KEY = 'grove_active_project_id';
+
+function slugifyProjectId(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  const rand = Math.random().toString(36).slice(2, 6);
+  return `proj_${base || 'sketch'}_${rand}`;
+}
 
 function nowTime(): string {
   return new Date().toTimeString().slice(0, 8);
@@ -157,16 +171,29 @@ export default function App() {
   const [inoCode, setInoCode] = useState<string>(() =>
     generateArduinoSketch(initialPreset.graph, initialPreset.hardwareConfig),
   );
+  const [activeProjectId, setActiveProjectId] = useState<string>(DEFAULT_PROJECT_ID);
+  const [savedProjects, setSavedProjects] = useState<ProjectRecord[]>([]);
+  const [isPresetMode, setIsPresetMode] = useState<boolean>(false);
+  const [activePresetName, setActivePresetName] = useState<string>('YOLO-Swift');
+  const [saveAsModalOpen, setSaveAsModalOpen] = useState<boolean>(false);
+  const [saveAsName, setSaveAsName] = useState<string>('');
+  const [saveAsError, setSaveAsError] = useState<string | null>(null);
+  const [saveAsSubmitting, setSaveAsSubmitting] = useState<boolean>(false);
+  const [saveAsReason, setSaveAsReason] = useState<string>('');
+  const [saveAsPendingAction, setSaveAsPendingAction] = useState<'compile' | 'deploy' | 'flash' | null>(null);
+  const [saveAsReturnToProjectId, setSaveAsReturnToProjectId] = useState<string>(DEFAULT_PROJECT_ID);
+
   const hasManualCodeEditRef = useRef(false);
   const applyGeneratedIno = useCallback((code: string) => {
     hasManualCodeEditRef.current = false;
     setInoCode(code);
   }, []);
   const handleManualCodeChange = useCallback((code: string) => {
+    if (isPresetMode) return;
     hasManualCodeEditRef.current = true;
     setInoCode(code);
     setHasUnsavedChanges(true);
-  }, []);
+  }, [isPresetMode]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [selectedPin, setSelectedPin] = useState<string | null>('D6_TX');
@@ -356,18 +383,49 @@ export default function App() {
           );
         }
 
-        const projResp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}`);
+        let allProjects: ProjectRecord[] = [];
+        const listResp = await fetch('/api/projects');
+        if (listResp.ok) {
+          const listData = (await listResp.json()) as { projects: ProjectRecord[] };
+          allProjects = Array.isArray(listData.projects) ? listData.projects : [];
+        }
+
+        let storedActiveId: string | null = null;
+        try {
+          storedActiveId = localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY);
+        } catch {
+          storedActiveId = null;
+        }
+
+        const matchedStored =
+          storedActiveId && allProjects.find((p) => p.id === storedActiveId);
+        const targetId = matchedStored
+          ? matchedStored.id
+          : allProjects.find((p) => p.id === DEFAULT_PROJECT_ID)
+            ? DEFAULT_PROJECT_ID
+            : allProjects[0]?.id || DEFAULT_PROJECT_ID;
+
+        const projResp = await fetch(`/api/projects/${targetId}`);
         if (projResp.ok) {
           const pData = (await projResp.json()) as { project: ProjectRecord };
+          setActiveProjectId(pData.project.id);
+          setSaveAsReturnToProjectId(pData.project.id);
           setProjectName(pData.project.name);
           setPreset(pData.project.preset);
           setHardwareConfig(pData.project.hardwareConfig);
           setGraph(pData.project.nodeGraph);
           setInoCode(pData.project.generatedIno);
+          setIsPresetMode(false);
           setHasUnsavedChanges(false);
+          setSavedProjects(allProjects.length > 0 ? allProjects : [pData.project]);
+          try {
+            localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pData.project.id);
+          } catch {
+            // ignore
+          }
         } else {
           // Initialize default project in persistence
-          await fetch(`/api/projects/${DEFAULT_PROJECT_ID}`, {
+          const createdResp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -381,6 +439,12 @@ export default function App() {
               ),
             }),
           });
+          if (createdResp.ok) {
+            const cData = (await createdResp.json()) as { project: ProjectRecord };
+            setSavedProjects([cData.project]);
+            setActiveProjectId(cData.project.id);
+            setSaveAsReturnToProjectId(cData.project.id);
+          }
         }
 
         const hasDataset = await refreshDataset();
@@ -404,7 +468,7 @@ export default function App() {
           if (jData.jobs.length > 0) setActiveTrainingJob(jData.jobs[0]);
         }
 
-        const buildsResp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}/builds`);
+        const buildsResp = await fetch(`/api/projects/${targetId}/builds`);
         if (buildsResp.ok) {
           const bData = (await buildsResp.json()) as { builds: FirmwareBuildRecord[] };
           if (bData.builds.length > 0) setLatestBuild(bData.builds[0]);
@@ -557,6 +621,7 @@ export default function App() {
   }, [historyFuture, graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses, appendLog]);
 
   const handleGraphChange = (nextGraph: SerializedGraph, label = 'Edit Graph') => {
+    if (isPresetMode) return;
     const syncedConfig = syncTransportFromGraph(nextGraph, hardwareConfig);
     const coalesceKey = label === 'Move Block' ? 'move_block' : undefined;
     commitGraphState(nextGraph, syncedConfig, label, coalesceKey);
@@ -567,6 +632,7 @@ export default function App() {
     key: string,
     value: string | number | boolean,
   ) => {
+    if (isPresetMode) return;
     const nextNodes = graph.nodes.map((n) =>
       n.id === nodeId
         ? {
@@ -586,6 +652,7 @@ export default function App() {
     nodeId: string,
     patch: Record<string, string | number | boolean>,
   ) => {
+    if (isPresetMode) return;
     const nextNodes = graph.nodes.map((n) =>
       n.id === nodeId
         ? {
@@ -602,6 +669,7 @@ export default function App() {
   };
 
   const handleUpdateEdge = (edgeId: string, patch: Partial<SerializedGraphEdge>) => {
+    if (isPresetMode) return;
     const nextEdges = graph.edges.map((e) =>
       e.id === edgeId ? { ...e, ...patch } : e,
     );
@@ -622,6 +690,7 @@ export default function App() {
 
   const handleDeleteEdge = useCallback(
     (edgeId: string) => {
+      if (isPresetMode) return;
       if (!graph.edges.some((e) => e.id === edgeId)) return;
       commitGraphState(
         { ...graph, edges: graph.edges.filter((e) => e.id !== edgeId) },
@@ -630,11 +699,12 @@ export default function App() {
       );
       setSelectedEdgeId((cur) => (cur === edgeId ? null : cur));
     },
-    [graph, hardwareConfig, commitGraphState],
+    [isPresetMode, graph, hardwareConfig, commitGraphState],
   );
 
   const handleDeleteNode = useCallback(
     (nodeId: string) => {
+      if (isPresetMode) return;
       const target = graph.nodes.find((n) => n.id === nodeId);
       if (!target) return;
       commitGraphState(
@@ -647,7 +717,7 @@ export default function App() {
       );
       setSelectedNodeId((cur) => (cur === nodeId ? null : cur));
     },
-    [graph, hardwareConfig, commitGraphState],
+    [isPresetMode, graph, hardwareConfig, commitGraphState],
   );
 
   const simulateAiGraphActions = useCallback(
@@ -809,6 +879,10 @@ export default function App() {
 
   const handleApplyAiGraphActions = useCallback(
     (actions: GraphActionProposal[]): { applied: number; skipped: string[] } => {
+      if (isPresetMode) {
+        appendLog('system', 'Read-only preset cannot be modified. Save As Project first.', 'warn');
+        return { applied: 0, skipped: ['Read-only preset mode is active — Save As Project first.'] };
+      }
       const result = simulateAiGraphActions(graph, actions);
       if (result.applied > 0) {
         const syncedConfig = syncTransportFromGraph(result.nextGraph, hardwareConfig);
@@ -821,10 +895,10 @@ export default function App() {
       }
       return { applied: result.applied, skipped: result.skipped };
     },
-    [graph, hardwareConfig, simulateAiGraphActions, syncTransportFromGraph, commitGraphState, appendLog],
+    [isPresetMode, graph, hardwareConfig, simulateAiGraphActions, syncTransportFromGraph, commitGraphState, appendLog],
   );
 
-  // Global Undo/Redo + Delete shortcuts (skipped while typing in inputs or Monaco code editor)
+  // Global Undo/Redo + Delete shortcuts (skipped while typing in inputs, Monaco, or read-only preset mode)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -835,7 +909,7 @@ export default function App() {
         tag === 'select' ||
         Boolean(target?.isContentEditable) ||
         Boolean(target?.closest('.monaco-editor'));
-      if (isEditingText) return;
+      if (isEditingText || isPresetMode || saveAsModalOpen) return;
 
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
@@ -866,7 +940,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo, handleDeleteNode, handleDeleteEdge, mode, selectedNodeId, selectedEdgeId, aiDrawerOpen, colabModalOpen, historyModalOpen]);
+  }, [isPresetMode, saveAsModalOpen, handleUndo, handleRedo, handleDeleteNode, handleDeleteEdge, mode, selectedNodeId, selectedEdgeId, aiDrawerOpen, colabModalOpen, historyModalOpen]);
 
   useEffect(() => {
     if (!hasUnsavedChanges) return;
@@ -878,19 +952,123 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [hasUnsavedChanges]);
 
+  const suggestSaveAsName = (baseName: string): string => {
+    const existingNames = new Set(savedProjects.map((p) => p.name.trim().toLowerCase()));
+    const candidate = `${baseName} Copy`;
+    if (!existingNames.has(candidate.toLowerCase())) return candidate;
+    let idx = 2;
+    while (existingNames.has(`${candidate} ${idx}`.toLowerCase())) idx++;
+    return `${candidate} ${idx}`;
+  };
+
+  const openSaveAsModal = (
+    afterAction: 'compile' | 'deploy' | 'flash' | null = null,
+    reason?: string,
+  ) => {
+    setSaveAsPendingAction(afterAction);
+    setSaveAsReason(
+      reason ||
+        (afterAction === 'compile'
+          ? `Presets are read-only examples. Save "${activePresetName}" as your own project copy to compile it.`
+          : afterAction === 'deploy'
+            ? `Presets are read-only examples. Save "${activePresetName}" as your own project copy to compile & flash it.`
+            : afterAction === 'flash'
+              ? `Presets are read-only examples. Save "${activePresetName}" as your own project copy before flashing.`
+              : isPresetMode
+                ? `Presets are read-only examples so the original template stays unchanged. Save a project copy to edit, build, or flash.`
+                : 'Duplicate the current graph and sketch into a new saved project.'),
+    );
+    const defaultName = suggestSaveAsName(isPresetMode ? activePresetName : projectName);
+    setSaveAsName(defaultName);
+    setSaveAsError(null);
+    setSaveAsModalOpen(true);
+  };
+
+  const handleOpenSavedProject = async (targetId: string) => {
+    try {
+      const resp = await fetch(`/api/projects/${encodeURIComponent(targetId)}`);
+      if (!resp.ok) throw new Error('Failed to open saved project.');
+      const data = (await resp.json()) as { project: ProjectRecord };
+      const p = data.project;
+      setActiveProjectId(p.id);
+      setSaveAsReturnToProjectId(p.id);
+      setProjectName(p.name);
+      setPreset(p.preset);
+      setHardwareConfig(p.hardwareConfig);
+      setGraph(p.nodeGraph);
+      setInoCode(p.generatedIno);
+      hasManualCodeEditRef.current = false;
+      setIsPresetMode(false);
+      setHasUnsavedChanges(false);
+      setHistoryPast([]);
+      setHistoryFuture([]);
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      try {
+        localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, p.id);
+      } catch {
+        // ignore
+      }
+      setSavedProjects((prev) => {
+        const exists = prev.some((x) => x.id === p.id);
+        return exists ? prev.map((x) => (x.id === p.id ? p : x)) : [p, ...prev];
+      });
+      const bResp = await fetch(`/api/projects/${encodeURIComponent(p.id)}/builds`).catch(() => null);
+      if (bResp?.ok) {
+        const bData = (await bResp.json()) as { builds: FirmwareBuildRecord[] };
+        setLatestBuild(bData.builds.length > 0 ? bData.builds[0] : null);
+      } else {
+        setLatestBuild(null);
+      }
+      appendLog('system', `Opened saved project "${p.name}".`, 'info');
+    } catch (err) {
+      appendLog('system', (err as Error).message, 'error');
+    }
+  };
+
   const handleSelectPreset = (nextPreset: string) => {
-    setPreset(nextPreset);
+    if (!nextPreset) return;
+    if (!isPresetMode) {
+      setSaveAsReturnToProjectId(activeProjectId);
+    }
     const loaded = getPresetGraph(nextPreset);
-    commitGraphState(loaded.graph, loaded.hardwareConfig, `Preset: ${nextPreset}`);
+    const freshIno = generateArduinoSketch(
+      loaded.graph,
+      loaded.hardwareConfig,
+      computeSketchClassNames(
+        loaded.graph,
+        deviceModelInfo,
+        dataset.classNames,
+        trainingJobs,
+        lastKnownDeviceClasses,
+      ),
+    );
+    setPreset(nextPreset);
+    setActivePresetName(nextPreset);
+    setIsPresetMode(true);
+    setHasUnsavedChanges(false);
+    setHistoryPast([]);
+    setHistoryFuture([]);
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
-    appendLog('system', `Loaded preset "${nextPreset}" and regenerated Arduino sketch.`, 'info');
+    setHardwareConfig(loaded.hardwareConfig);
+    setGraph(loaded.graph);
+    applyGeneratedIno(freshIno);
+    appendLog(
+      'system',
+      `Opened read-only preset example "${nextPreset}". Original saved projects are untouched — click "Save As Project..." to edit or build.`,
+      'info',
+    );
   };
 
   const handleSaveProject = async () => {
+    if (isPresetMode) {
+      openSaveAsModal(null);
+      return;
+    }
     setSavingProject(true);
     try {
-      const resp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}`, {
+      const resp = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -902,8 +1080,15 @@ export default function App() {
         }),
       });
       if (!resp.ok) throw new Error('Failed to save project');
+      const data = (await resp.json()) as { project: ProjectRecord };
+      setSavedProjects((prev) => {
+        const exists = prev.some((p) => p.id === data.project.id);
+        return exists
+          ? prev.map((p) => (p.id === data.project.id ? data.project : p))
+          : [data.project, ...prev];
+      });
       setHasUnsavedChanges(false);
-      appendLog('system', 'Project saved to database.', 'success');
+      appendLog('system', `Project "${projectName}" saved to database.`, 'success');
     } catch (err) {
       appendLog('system', (err as Error).message, 'error');
     } finally {
@@ -911,15 +1096,88 @@ export default function App() {
     }
   };
 
+  const handleConfirmSaveAs = async () => {
+    const trimmed = saveAsName.trim().slice(0, 120);
+    if (!trimmed) {
+      setSaveAsError('Please enter a project name.');
+      return;
+    }
+    setSaveAsSubmitting(true);
+    setSaveAsError(null);
+    const newId = slugifyProjectId(trimmed);
+    const pendingAction = saveAsPendingAction;
+    try {
+      const resp = await fetch(`/api/projects/${encodeURIComponent(newId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: trimmed,
+          preset: isPresetMode ? activePresetName : preset,
+          hardwareConfig,
+          nodeGraph: graph,
+          generatedIno: inoCode,
+        }),
+      });
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        throw new Error(`Failed to save new project (${resp.status})${errText ? `: ${errText.slice(0, 100)}` : ''}`);
+      }
+      const data = (await resp.json()) as { project: ProjectRecord };
+      const created = data.project;
+      setSavedProjects((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+      setActiveProjectId(created.id);
+      setSaveAsReturnToProjectId(created.id);
+      setProjectName(created.name);
+      setPreset(created.preset);
+      setIsPresetMode(false);
+      setHasUnsavedChanges(false);
+      setHistoryPast([]);
+      setHistoryFuture([]);
+      setLatestBuild(null);
+      try {
+        localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, created.id);
+      } catch {
+        // ignore
+      }
+      setSaveAsModalOpen(false);
+      setSaveAsPendingAction(null);
+      appendLog(
+        'system',
+        `Saved editable project copy "${created.name}" (from preset "${created.preset}").`,
+        'success',
+      );
+      if (pendingAction === 'compile') {
+        void compileFirmware(false, created.id);
+      } else if (pendingAction === 'deploy') {
+        if (!xiaoConnected || !espMonitorRef.current) {
+          appendLog('build', 'Project saved. Connect XIAO ESP32S3 via USB to deploy & flash.', 'warn');
+          setConsoleTab('build');
+        } else {
+          void compileFirmware(true, created.id);
+        }
+      } else if (pendingAction === 'flash') {
+        appendLog('build', 'Project saved. Compile this new project first before flashing.', 'warn');
+        setConsoleTab('build');
+      }
+    } catch (err) {
+      setSaveAsError((err as Error).message);
+    } finally {
+      setSaveAsSubmitting(false);
+    }
+  };
+
   const handleSaveVersion = async (
     label: string,
     notes: string,
   ): Promise<ProjectVersionSummary> => {
+    if (isPresetMode) {
+      throw new Error('Presets are read-only examples. Use "Save As Project..." first to save version snapshots.');
+    }
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 15000);
     try {
       // Ensure parent project row exists in SQLite before creating snapshot
-      const ensureResp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}`, {
+      const ensureResp = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -941,7 +1199,7 @@ export default function App() {
       }
       setHasUnsavedChanges(false);
 
-      const resp = await fetch(`/api/projects/${DEFAULT_PROJECT_ID}/versions`, {
+      const resp = await fetch(`/api/projects/${encodeURIComponent(activeProjectId)}/versions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -1079,6 +1337,10 @@ export default function App() {
   };
 
   const handleRestoreVersion = (version: ProjectVersionRecord) => {
+    if (isPresetMode) {
+      openSaveAsModal(null, 'Presets are read-only examples. Save As a project copy before restoring versions.');
+      return;
+    }
     const nextPreset = version.preset || preset;
     const normalized = normalizeImportedGraphAndHw(
       version.nodeGraph,
@@ -1157,6 +1419,9 @@ export default function App() {
   };
 
   const handleImportProjectJson = async (file: File): Promise<string> => {
+    if (isPresetMode) {
+      throw new Error('Presets are read-only examples. Click "Save As Project..." or "Back to Project" before importing JSON.');
+    }
     const text = await file.text();
     let parsed: Record<string, unknown>;
     try {
@@ -1217,6 +1482,10 @@ export default function App() {
   };
 
   const handleToggleTransport = () => {
+    if (isPresetMode) {
+      openSaveAsModal(null, 'Presets are read-only examples. Save As Project to switch UART / I2C transport.');
+      return;
+    }
     const nextTransport = hardwareConfig.transport === 'uart' ? 'i2c' : 'uart';
     const nextConfig: HardwareConfig = { ...hardwareConfig, transport: nextTransport };
     const nextKind = nextTransport === 'i2c' ? 'sscma_i2c_client' : 'sscma_uart_client';
@@ -1436,11 +1705,16 @@ export default function App() {
   };
 
   // Compile Firmware via Backend arduino-cli + SSE
-  const compileFirmware = async (flashAfterBuild = false) => {
+  const compileFirmware = async (flashAfterBuild = false, overrideProjectId?: string) => {
+    if (isPresetMode && !overrideProjectId) {
+      openSaveAsModal(flashAfterBuild ? 'deploy' : 'compile');
+      return;
+    }
     if (isCompiling || isFlashingXiaoRef.current) {
       appendLog('build', 'A firmware compile or flash operation is already in progress.', 'warn');
       return;
     }
+    const targetProjectId = overrideProjectId || activeProjectId;
     buildEsRef.current?.close();
     buildEsRef.current = null;
     setIsCompiling(true);
@@ -1461,7 +1735,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          projectId: DEFAULT_PROJECT_ID,
+          projectId: targetProjectId,
           sourceIno: inoCode,
         }),
       });
@@ -1595,6 +1869,10 @@ export default function App() {
   };
 
   const handleFlashXiaoOnly = async () => {
+    if (isPresetMode) {
+      openSaveAsModal('flash');
+      return;
+    }
     if (isCompiling || isFlashingXiaoRef.current) {
       appendLog('build', 'A firmware compile or flash operation is already in progress.', 'warn');
       return;
@@ -1618,6 +1896,10 @@ export default function App() {
   };
 
   const handleDeployAndFlash = async () => {
+    if (isPresetMode) {
+      openSaveAsModal('deploy');
+      return;
+    }
     if (isCompiling || isFlashingXiaoRef.current) {
       appendLog('build', 'Firmware deploy is already running.', 'warn');
       return;
@@ -2161,9 +2443,14 @@ export default function App() {
                 icon: <Folder className="w-3.5 h-3.5 shrink-0 opacity-90" />,
                 items: [
                   {
-                    label: 'Save Project',
+                    label: isPresetMode ? 'Save As Project...' : 'Save Project',
                     icon: <Save className="w-3.5 h-3.5 shrink-0" />,
                     action: () => void handleSaveProject(),
+                  },
+                  {
+                    label: 'Save As New Project...',
+                    icon: <CopyPlus className="w-3.5 h-3.5 shrink-0" />,
+                    action: () => openSaveAsModal(null),
                   },
                   {
                     label: 'Version History & Backup...',
@@ -2176,7 +2463,7 @@ export default function App() {
                     action: () => void handleExportProjectZip(),
                   },
                   {
-                    label: 'Reset to YOLO-Swift Preset',
+                    label: 'Open Example: YOLO-Swift',
                     icon: <RotateCcw className="w-3.5 h-3.5 shrink-0" />,
                     action: () => handleSelectPreset('YOLO-Swift'),
                   },
@@ -2282,6 +2569,43 @@ export default function App() {
                         <span>{item.label}</span>
                       </button>
                     ))}
+                    {menu.id === 'file' && savedProjects.length > 0 && (
+                      <>
+                        <div className="my-1 border-t border-[#EDEBE9]" />
+                        <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-[#605E5C]">
+                          Saved Projects ({savedProjects.length})
+                        </div>
+                        <div className="max-h-56 overflow-y-auto">
+                          {savedProjects.map((p) => {
+                            const isActive = !isPresetMode && p.id === activeProjectId;
+                            return (
+                              <button
+                                key={p.id}
+                                type="button"
+                                onClick={() => {
+                                  setOpenMenu(null);
+                                  void handleOpenSavedProject(p.id);
+                                }}
+                                className={`group w-full flex items-center gap-2 text-left px-3 py-1.5 text-[12px] hover:bg-[#EFF6FC] hover:text-[#005A9E] ${
+                                  isActive
+                                    ? 'bg-[#EFF6FC]/60 text-[#005A9E] font-medium'
+                                    : 'text-[#201F1E]'
+                                }`}
+                              >
+                                <span className="w-3.5 shrink-0 text-[#0078D4]">
+                                  {isActive ? (
+                                    <Check className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <FolderOpen className="w-3.5 h-3.5 text-[#605E5C] group-hover:text-[#005A9E]" />
+                                  )}
+                                </span>
+                                <span className="truncate">{p.name}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -2321,14 +2645,25 @@ export default function App() {
         {/* Right: Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
           <select
-            value={preset}
-            onChange={(e) => handleSelectPreset(e.target.value)}
-            aria-label="Preset selector"
-            className="hidden lg:block max-w-[196px] truncate px-2 py-1 rounded border border-white/25 bg-white/15 text-[12px] text-white hover:bg-white/20 focus:bg-white focus:text-[#201F1E] focus:outline-none"
+            value={isPresetMode ? activePresetName : ''}
+            onChange={(e) => {
+              const val = e.target.value;
+              if (val) handleSelectPreset(val);
+            }}
+            aria-label="Preset example selector"
+            title="Open a read-only example preset (never overwrites your saved projects)"
+            className={`hidden lg:block max-w-[205px] truncate px-2 py-1 rounded border text-[12px] focus:bg-white focus:text-[#201F1E] focus:outline-none ${
+              isPresetMode
+                ? 'border-[#FFE599] bg-[#FFF4CE] text-[#7A5300] font-medium'
+                : 'border-white/25 bg-white/15 text-white hover:bg-white/20'
+            }`}
           >
+            <option value="" disabled className="text-[#605E5C] bg-white">
+              Examples (Presets)...
+            </option>
             {PRESET_NAMES.map((p) => (
               <option key={p} value={p} className="text-[#201F1E] bg-white">
-                Preset: {p}
+                Example: {p}
               </option>
             ))}
           </select>
@@ -2336,12 +2671,14 @@ export default function App() {
           <div className="flex items-center gap-0.5">
             <button
               type="button"
-              disabled={historyPast.length === 0}
+              disabled={isPresetMode || historyPast.length === 0}
               onClick={handleUndo}
               title={
-                historyPast.length > 0
-                  ? `Undo: ${historyPast[historyPast.length - 1].label} (Ctrl+Z)`
-                  : 'Undo (Ctrl+Z)'
+                isPresetMode
+                  ? 'Read-only preset — Save As Project to edit'
+                  : historyPast.length > 0
+                    ? `Undo: ${historyPast[historyPast.length - 1].label} (Ctrl+Z)`
+                    : 'Undo (Ctrl+Z)'
               }
               className="p-1.5 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-white disabled:opacity-40"
             >
@@ -2349,12 +2686,14 @@ export default function App() {
             </button>
             <button
               type="button"
-              disabled={historyFuture.length === 0}
+              disabled={isPresetMode || historyFuture.length === 0}
               onClick={handleRedo}
               title={
-                historyFuture.length > 0
-                  ? `Redo: ${historyFuture[historyFuture.length - 1].label} (Ctrl+Y)`
-                  : 'Redo (Ctrl+Y)'
+                isPresetMode
+                  ? 'Read-only preset — Save As Project to edit'
+                  : historyFuture.length > 0
+                    ? `Redo: ${historyFuture[historyFuture.length - 1].label} (Ctrl+Y)`
+                    : 'Redo (Ctrl+Y)'
               }
               className="p-1.5 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-white disabled:opacity-40"
             >
@@ -2366,12 +2705,18 @@ export default function App() {
             type="button"
             disabled={savingProject}
             onClick={() => void handleSaveProject()}
-            title={hasUnsavedChanges ? 'Unsaved changes — click to save' : 'Project saved'}
+            title={
+              isPresetMode
+                ? 'Presets are read-only — click to Save As Project copy'
+                : hasUnsavedChanges
+                  ? 'Unsaved changes — click to save'
+                  : 'Project saved'
+            }
             className="relative flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
           >
-            <Save className="w-3.5 h-3.5 text-white" />
-            <span>{savingProject ? 'Saving...' : 'Save'}</span>
-            {hasUnsavedChanges && !savingProject && (
+            {isPresetMode ? <CopyPlus className="w-3.5 h-3.5 text-white" /> : <Save className="w-3.5 h-3.5 text-white" />}
+            <span>{savingProject ? 'Saving...' : isPresetMode ? 'Save As...' : 'Save'}</span>
+            {!isPresetMode && hasUnsavedChanges && !savingProject && (
               <span className="w-1.5 h-1.5 rounded-full bg-[#FFE599] shrink-0" />
             )}
           </button>
@@ -2409,12 +2754,22 @@ export default function App() {
                 title={
                   !xiaoConnected
                     ? 'Connect XIAO ESP32S3 first to Deploy & Flash'
-                    : 'Compile (if needed) & Flash firmware to XIAO ESP32S3'
+                    : isPresetMode
+                      ? 'Save preset as a project copy, compile, and flash to XIAO ESP32S3'
+                      : 'Compile (if needed) & Flash firmware to XIAO ESP32S3'
                 }
                 className="flex items-center gap-1.5 pl-3 pr-2.5 py-1 bg-white hover:bg-[#EFF6FC] active:bg-[#DEECF9] text-[#005A9E] text-[12px] font-semibold disabled:opacity-55 disabled:cursor-not-allowed whitespace-nowrap"
               >
                 <Rocket className="w-3.5 h-3.5" />
-                <span>{isCompiling ? 'Compiling...' : isFlashingXiao ? 'Flashing...' : 'Deploy'}</span>
+                <span>
+                  {isCompiling
+                    ? 'Compiling...'
+                    : isFlashingXiao
+                      ? 'Flashing...'
+                      : isPresetMode
+                        ? 'Save As & Deploy'
+                        : 'Deploy'}
+                </span>
               </button>
               <button
                 type="button"
@@ -2448,9 +2803,11 @@ export default function App() {
                 >
                   <Hammer className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[#605E5C] group-hover:text-[#005A9E]" />
                   <div className="min-w-0">
-                    <div className="font-medium leading-tight">Compile</div>
+                    <div className="font-medium leading-tight">
+                      {isPresetMode ? 'Save As & Compile' : 'Compile'}
+                    </div>
                     <div className="text-[10px] text-[#605E5C] leading-tight mt-0.5">
-                      Build .bin only (arduino-cli)
+                      {isPresetMode ? 'Save preset copy, then build .bin' : 'Build .bin only (arduino-cli)'}
                     </div>
                   </div>
                 </button>
@@ -2512,6 +2869,41 @@ export default function App() {
         </div>
       </header>
 
+      {/* Show compact banner ONLY when previewing a Read-Only Preset Example */}
+      {isPresetMode && (
+        <div className="h-[32px] shrink-0 px-3 bg-[#FFF9E6] border-b border-[#F3D878] flex items-center justify-between gap-3 text-[11px] text-[#7A5300]">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#FFF4CE] border border-[#E6C257] font-semibold uppercase tracking-wide text-[10px] shrink-0">
+              <Lock className="w-3 h-3" />
+              Read-Only Preset
+            </span>
+            <span className="font-semibold text-[#5C3D00] truncate">
+              {activePresetName}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {savedProjects.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleOpenSavedProject(saveAsReturnToProjectId || savedProjects[0].id)}
+                className="flex items-center gap-1 px-2 py-0.5 rounded border border-[#E6C257] bg-white hover:bg-[#FFF4CE] text-[#5C3D00] font-medium whitespace-nowrap"
+              >
+                <FolderOpen className="w-3 h-3" />
+                <span>Back to Project</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => openSaveAsModal(null)}
+              className="flex items-center gap-1 px-2.5 py-0.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white font-medium whitespace-nowrap"
+            >
+              <CopyPlus className="w-3 h-3" />
+              <span>Save As Project...</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main 4-Pane Workbench Body */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Pane: 3D Device Digital Twin & Pinout Configurator */}
@@ -2534,9 +2926,10 @@ export default function App() {
                 selectedNodeId={selectedNodeId}
                 selectedEdgeId={selectedEdgeId}
                 showLibrary={true}
+                readOnly={isPresetMode}
                 livePreviewFrameUrl={livePreviewFrameUrl}
-                canUndo={historyPast.length > 0}
-                canRedo={historyFuture.length > 0}
+                canUndo={!isPresetMode && historyPast.length > 0}
+                canRedo={!isPresetMode && historyFuture.length > 0}
                 undoLabel={historyPast[historyPast.length - 1]?.label}
                 redoLabel={historyFuture[historyFuture.length - 1]?.label}
                 onChangeGraph={handleGraphChange}
@@ -2545,6 +2938,7 @@ export default function App() {
                 onUndo={handleUndo}
                 onRedo={handleRedo}
                 onSaveGraph={() => void handleSaveProject()}
+                onRequestSaveAs={() => openSaveAsModal(null)}
               />
             )}
 
@@ -2555,9 +2949,10 @@ export default function App() {
                   selectedNodeId={selectedNodeId}
                   selectedEdgeId={selectedEdgeId}
                   showLibrary={false}
+                  readOnly={isPresetMode}
                   livePreviewFrameUrl={livePreviewFrameUrl}
-                  canUndo={historyPast.length > 0}
-                  canRedo={historyFuture.length > 0}
+                  canUndo={!isPresetMode && historyPast.length > 0}
+                  canRedo={!isPresetMode && historyFuture.length > 0}
                   undoLabel={historyPast[historyPast.length - 1]?.label}
                   redoLabel={historyFuture[historyFuture.length - 1]?.label}
                   onChangeGraph={handleGraphChange}
@@ -2566,15 +2961,19 @@ export default function App() {
                   onUndo={handleUndo}
                   onRedo={handleRedo}
                   onSaveGraph={() => void handleSaveProject()}
+                  onRequestSaveAs={() => openSaveAsModal(null)}
                 />
                 <CodeEditorPane
                   code={inoCode}
+                  fileName={isPresetMode ? activePresetName : projectName}
                   isCompiling={isCompiling}
+                  readOnly={isPresetMode}
                   onChangeCode={handleManualCodeChange}
                   onRegenerateFromNodes={() =>
                     applyGeneratedIno(generateArduinoSketch(graph, hardwareConfig, sketchClassNames))
                   }
                   onCompileArduino={() => void compileFirmware(false)}
+                  onRequestSaveAs={() => openSaveAsModal(null)}
                 />
               </div>
             )}
@@ -2582,12 +2981,15 @@ export default function App() {
             {mode === 'code' && (
               <CodeEditorPane
                 code={inoCode}
+                fileName={isPresetMode ? activePresetName : projectName}
                 isCompiling={isCompiling}
+                readOnly={isPresetMode}
                 onChangeCode={handleManualCodeChange}
                 onRegenerateFromNodes={() =>
                   applyGeneratedIno(generateArduinoSketch(graph, hardwareConfig, sketchClassNames))
                 }
                 onCompileArduino={() => void compileFirmware(false)}
+                onRequestSaveAs={() => openSaveAsModal(null)}
               />
             )}
 
@@ -2697,6 +3099,8 @@ export default function App() {
             onFlashModel={(opts) => void handleFlashVelaModel(opts)}
             onSetScoreThreshold={handleSetScoreThreshold}
             onSetIouThreshold={handleSetIouThreshold}
+            readOnly={isPresetMode}
+            onRequestSaveAs={() => openSaveAsModal(null)}
             onUpdateNodeParam={handleUpdateNodeParam}
             onUpdateNodeParams={handleUpdateNodeParams}
             onUpdateEdge={handleUpdateEdge}
@@ -2717,7 +3121,7 @@ export default function App() {
           activeEdges: graph.edges.filter((e) => e.enabled !== false).length,
           problems: graphValidation.problems.length,
         }}
-        canUndo={historyPast.length > 0}
+        canUndo={!isPresetMode && historyPast.length > 0}
         onUndo={handleUndo}
         onPreviewGraphActions={handlePreviewAiGraphActions}
         onApplyGraphActions={handleApplyAiGraphActions}
@@ -2728,7 +3132,7 @@ export default function App() {
       {/* Version History & Backup Modal */}
       <VersionHistoryModal
         open={historyModalOpen}
-        projectId={DEFAULT_PROJECT_ID}
+        projectId={activeProjectId}
         currentNodeCount={graph.nodes.length}
         currentEdgeCount={graph.edges.length}
         currentPreset={preset}
@@ -2739,6 +3143,97 @@ export default function App() {
         onImportJsonFile={handleImportProjectJson}
         onLog={(msg, level) => appendLog('system', msg, level)}
       />
+
+      {/* Save As Project Modal (Arduino IDE Example Copy flow) */}
+      {saveAsModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleConfirmSaveAs();
+            }}
+            className="bg-white rounded-md border border-[#E1DFDD] shadow-xl w-full max-w-[460px] overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#E1DFDD] bg-[#FAF9F8]">
+              <div className="flex items-center gap-2 text-[13px] font-semibold text-[#201F1E]">
+                <CopyPlus className="w-4 h-4 text-[#0078D4]" />
+                <span>Save As Project Copy</span>
+              </div>
+              <button
+                type="button"
+                disabled={saveAsSubmitting}
+                onClick={() => {
+                  setSaveAsModalOpen(false);
+                  setSaveAsPendingAction(null);
+                }}
+                className="p-1 rounded hover:bg-[#EDEBE9] text-[#605E5C] disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-[12px] text-[#323130]">
+              <p className="leading-relaxed">{saveAsReason}</p>
+              <div className="space-y-1">
+                <label
+                  htmlFor="save-as-project-name"
+                  className="block text-[11px] font-semibold text-[#201F1E]"
+                >
+                  New Project Name
+                </label>
+                <input
+                  id="save-as-project-name"
+                  type="text"
+                  autoFocus
+                  maxLength={120}
+                  value={saveAsName}
+                  onChange={(e) => {
+                    setSaveAsName(e.target.value);
+                    if (saveAsError) setSaveAsError(null);
+                  }}
+                  placeholder="e.g. My ROI Smart Surveillance"
+                  className="w-full px-3 py-1.5 rounded border border-[#D2D0CE] text-[12px] text-[#201F1E] focus:border-[#0078D4] focus:outline-none"
+                />
+                {saveAsError && (
+                  <p className="text-[11px] text-[#A4262C]">{saveAsError}</p>
+                )}
+              </div>
+              <div className="px-2.5 py-2 rounded bg-[#FAF9F8] border border-[#E1DFDD] text-[11px] text-[#605E5C]">
+                Source template:{' '}
+                <span className="font-mono-tabular font-medium text-[#201F1E]">
+                  {isPresetMode ? activePresetName : preset}
+                </span>
+                {isPresetMode && <span> (Read-Only Example — stays untouched)</span>}
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={saveAsSubmitting}
+                  onClick={() => {
+                    setSaveAsModalOpen(false);
+                    setSaveAsPendingAction(null);
+                  }}
+                  className="px-3 py-1.5 rounded border border-[#D2D0CE] text-[12px] text-[#201F1E] hover:border-[#8A8886] disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saveAsSubmitting}
+                  className="px-3.5 py-1.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium disabled:opacity-55"
+                >
+                  {saveAsSubmitting
+                    ? 'Saving...'
+                    : saveAsPendingAction === 'compile'
+                      ? 'Save & Compile'
+                      : saveAsPendingAction === 'deploy'
+                        ? 'Save & Deploy'
+                        : 'Save Project Copy'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Google Colab T4 Setup & Cloudflare Tunnel Modal */}
       {colabModalOpen && (

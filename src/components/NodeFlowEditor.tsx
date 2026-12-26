@@ -50,6 +50,7 @@ import {
   Radio,
   Undo2,
   Redo2,
+  Lock,
 } from 'lucide-react';
 import {
   NODE_CATALOG,
@@ -322,6 +323,7 @@ interface NodeFlowEditorProps {
   selectedNodeId: string | null;
   selectedEdgeId: string | null;
   showLibrary: boolean;
+  readOnly?: boolean;
   livePreviewFrameUrl?: string | null;
   canUndo?: boolean;
   canRedo?: boolean;
@@ -333,6 +335,7 @@ interface NodeFlowEditorProps {
   onUndo?: () => void;
   onRedo?: () => void;
   onSaveGraph: () => void;
+  onRequestSaveAs?: () => void;
 }
 
 const CATEGORY_LABELS: Record<StudioNodeCategory, string> = {
@@ -348,6 +351,7 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
   selectedNodeId,
   selectedEdgeId,
   showLibrary,
+  readOnly = false,
   livePreviewFrameUrl,
   canUndo = false,
   canRedo = false,
@@ -359,6 +363,7 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
   onUndo,
   onRedo,
   onSaveGraph,
+  onRequestSaveAs,
 }) => {
   const [search, setSearch] = useState('');
   const [nodePreviews, setNodePreviews] = useState(true);
@@ -527,7 +532,7 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
           n.position.y !== graph.nodes[idx]?.position.y,
       );
 
-    if (graphTopologyOrPosChanged) {
+    if (graphTopologyOrPosChanged && !readOnly) {
       const validIds = new Set(nextNodes.map((n) => n.id));
       const cleanEdges = graph.edges.filter(
         (e) => validIds.has(e.source) && validIds.has(e.target),
@@ -567,13 +572,17 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
           e.source !== graph.edges[idx]?.source ||
           e.target !== graph.edges[idx]?.target,
       );
-    if (edgesChanged) {
+    if (edgesChanged && !readOnly) {
       const label = nextEdges.length < graph.edges.length ? 'Delete Wire' : 'Update Wire';
       onChangeGraph({ ...graph, edges: nextEdges }, label);
     }
   };
 
   const handleConnect = (conn: Connection) => {
+    if (readOnly) {
+      onRequestSaveAs?.();
+      return;
+    }
     if (!conn.source || !conn.target) return;
     const check = canConnectNodes(
       graph,
@@ -618,6 +627,10 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
   };
 
   const handleAddNode = (kind: StudioNodeKind) => {
+    if (readOnly) {
+      onRequestSaveAs?.();
+      return;
+    }
     const id = `node_${kind}_${Date.now().toString(36).slice(-4)}`;
     const offset = (graph.nodes.length % 5) * 35;
     const data = createNodeDataFromKind(kind);
@@ -639,6 +652,10 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
   };
 
   const handleDeleteSelected = () => {
+    if (readOnly) {
+      onRequestSaveAs?.();
+      return;
+    }
     if (selectedNodeId) {
       const nodeTitle = nodesById.get(selectedNodeId)?.data.title || 'Block';
       onChangeGraph(
@@ -731,9 +748,14 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
                         <button
                           key={item.kind}
                           type="button"
+                          disabled={readOnly}
                           onClick={() => handleAddNode(item.kind)}
-                          title={`${item.description} (Click to add to canvas)`}
-                          className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-left text-[12px] text-[#201F1E] bg-white border border-[#E1DFDD] hover:border-[#0078D4] hover:bg-[#EFF6FC] transition-colors"
+                          title={
+                            readOnly
+                              ? 'Read-only preset — Save As Project to add blocks'
+                              : `${item.description} (Click to add to canvas)`
+                          }
+                          className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-left text-[12px] text-[#201F1E] bg-white border border-[#E1DFDD] hover:border-[#0078D4] hover:bg-[#EFF6FC] disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                         >
                           {getNodeIcon(item.kind)}
                           <span className="truncate">{item.title}</span>
@@ -778,10 +800,16 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
                     : validation.problems[0]}
               </span>
             </div>
+            {readOnly && (
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#FFF4CE] border border-[#F3D878] text-[#7A5300] text-[11px] font-medium shadow-xs shrink-0">
+                <Lock className="w-3 h-3" />
+                Read-Only Preset
+              </span>
+            )}
           </div>
 
           <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
-            {onUndo && (
+            {!readOnly && onUndo && (
               <button
                 type="button"
                 disabled={!canUndo}
@@ -792,7 +820,7 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
                 <Undo2 className="w-3.5 h-3.5" />
               </button>
             )}
-            {onRedo && (
+            {!readOnly && onRedo && (
               <button
                 type="button"
                 disabled={!canRedo}
@@ -803,7 +831,7 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
                 <Redo2 className="w-3.5 h-3.5" />
               </button>
             )}
-            {(selectedNodeId || selectedEdgeId) && (
+            {!readOnly && (selectedNodeId || selectedEdgeId) && (
               <button
                 type="button"
                 onClick={handleDeleteSelected}
@@ -828,11 +856,15 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
             </button>
             <button
               type="button"
-              onClick={onSaveGraph}
-              className="flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-[#D2D0CE] hover:border-[#0078D4] hover:text-[#0078D4] text-[11px] font-medium text-[#323130] shadow-xs whitespace-nowrap"
+              onClick={readOnly && onRequestSaveAs ? onRequestSaveAs : onSaveGraph}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-medium shadow-xs whitespace-nowrap ${
+                readOnly
+                  ? 'bg-[#0078D4] border-[#005A9E] hover:bg-[#106EBE] text-white'
+                  : 'bg-white border-[#D2D0CE] hover:border-[#0078D4] hover:text-[#0078D4] text-[#323130]'
+              }`}
             >
               <Save className="w-3.5 h-3.5" />
-              <span>Save Graph</span>
+              <span>{readOnly ? 'Save As Project...' : 'Save Graph'}</span>
             </button>
           </div>
         </div>
@@ -842,10 +874,15 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
             nodes={rfNodes}
             edges={rfEdges}
             nodeTypes={nodeTypes}
+            nodesDraggable={!readOnly}
+            nodesConnectable={!readOnly}
+            edgesReconnectable={!readOnly}
+            elementsSelectable={true}
             onNodesChange={handleNodesChange}
             onEdgesChange={handleEdgesChange}
             onConnect={handleConnect}
             isValidConnection={(conn) =>
+              !readOnly &&
               canConnectNodes(
                 graph,
                 conn.source || '',

@@ -1,13 +1,16 @@
 import React, { useState } from 'react';
 import Editor, { type Monaco } from '@monaco-editor/react';
-import { Copy, Check, Download, RefreshCw, Hammer } from 'lucide-react';
+import { Copy, Check, Download, RefreshCw, Hammer, Lock } from 'lucide-react';
 
 interface CodeEditorPaneProps {
   code: string;
+  fileName?: string;
   isCompiling: boolean;
+  readOnly?: boolean;
   onChangeCode: (next: string) => void;
   onRegenerateFromNodes: () => void;
   onCompileArduino: () => void;
+  onRequestSaveAs?: () => void;
 }
 
 function handleEditorBeforeMount(monaco: Monaco) {
@@ -53,10 +56,13 @@ function handleEditorBeforeMount(monaco: Monaco) {
 
 export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   code,
+  fileName,
   isCompiling,
+  readOnly = false,
   onChangeCode,
   onRegenerateFromNodes,
   onCompileArduino,
+  onRequestSaveAs,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -70,12 +76,16 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     }
   };
 
+  const displayFileName = fileName?.trim()
+    ? `${fileName.trim().replace(/\.ino$/i, '')}.ino`
+    : 'xiao_esp32s3_sscma_server.ino';
+
   const handleDownloadIno = () => {
     const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'xiao_esp32s3_sscma_server.ino';
+    a.download = displayFileName.replace(/[^a-zA-Z0-9._-]+/g, '_');
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -83,15 +93,30 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   return (
     <div className="flex flex-col h-full w-full min-w-0 min-h-0 overflow-hidden bg-white border-l border-[#E1DFDD]">
       {/* Header */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-[#E1DFDD] bg-[#FAF9F8]">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[#E1DFDD] bg-[#FAF9F8]">
         <div className="min-w-0">
-          <div className="text-[12px] font-semibold text-[#201F1E] truncate">
-            Arduino Source Code
+          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#201F1E] truncate">
+            <span className="truncate">Arduino Source Code</span>
+            {readOnly && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#FFF4CE] border border-[#F3D878] text-[#7A5300] text-[10px] font-medium shrink-0">
+                <Lock className="w-2.5 h-2.5" />
+                Read-Only Preset
+              </span>
+            )}
           </div>
           <div className="text-[11px] font-mono-tabular text-[#605E5C] truncate">
-            xiao_esp32s3_sscma_server.ino · C++17
+            {displayFileName} · C++17
           </div>
         </div>
+        {readOnly && onRequestSaveAs && (
+          <button
+            type="button"
+            onClick={onRequestSaveAs}
+            className="px-2 py-1 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[11px] font-medium whitespace-nowrap shrink-0"
+          >
+            Save As to Edit
+          </button>
+        )}
       </div>
 
       {/* Action Toolbar */}
@@ -116,8 +141,10 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
 
         <button
           type="button"
+          disabled={readOnly}
           onClick={onRegenerateFromNodes}
-          className="flex items-center gap-1 px-2 py-1 rounded border border-[#E1DFDD] hover:border-[#0078D4] text-[11px] text-[#323130] whitespace-nowrap"
+          title={readOnly ? 'Read-only preset — Save As Project first to regenerate/edit' : 'Regenerate C++ code from nodes'}
+          className="flex items-center gap-1 px-2 py-1 rounded border border-[#E1DFDD] hover:border-[#0078D4] text-[11px] text-[#323130] disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
         >
           <RefreshCw className="w-3 h-3" />
           <span>Generate From Nodes</span>
@@ -127,15 +154,22 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           type="button"
           disabled={isCompiling}
           onClick={onCompileArduino}
+          title={readOnly ? 'Prompts Save As Project before compiling this preset' : 'Compile firmware with arduino-cli'}
           className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#EFF6FC] border border-[#C7E0F4] hover:bg-[#DEECF9] text-[11px] font-medium text-[#005A9E] disabled:opacity-50 whitespace-nowrap"
         >
           <Hammer className="w-3 h-3" />
-          <span>{isCompiling ? 'Compiling...' : 'arduino-cli Compile (Colab)'}</span>
+          <span>
+            {isCompiling
+              ? 'Compiling...'
+              : readOnly
+                ? 'Save As & Compile'
+                : 'arduino-cli Compile (Colab)'}
+          </span>
         </button>
       </div>
 
       {/* Monaco Light C++ Editor */}
-      <div className="flex-1 min-h-0 min-w-0 overflow-hidden bg-white">
+      <div className={`flex-1 min-h-0 min-w-0 overflow-hidden ${readOnly ? 'bg-[#FAF9F8]' : 'bg-white'}`}>
         <Editor
           height="100%"
           defaultLanguage="cpp"
@@ -143,8 +177,12 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           theme="grove-cpp-light"
           beforeMount={handleEditorBeforeMount}
           value={code}
-          onChange={(val) => onChangeCode(val ?? '')}
+          onChange={(val) => {
+            if (!readOnly) onChangeCode(val ?? '');
+          }}
           options={{
+            readOnly,
+            domReadOnly: readOnly,
             minimap: { enabled: false },
             fontSize: 12,
             lineHeight: 19,
