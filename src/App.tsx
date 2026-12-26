@@ -121,14 +121,15 @@ function computeSketchClassNames(
   deviceInfo: DeviceModelInfo | null,
   datasetClassNames: string[],
   jobs: TrainingJobRecord[] = [],
+  cachedDeviceClasses: string[] = [],
 ): string[] {
   const aiNode = targetGraph.nodes.find((n) => n.data.category === 'ai-ml');
   const modelSource = String(aiNode?.data.params.modelSource || 'device');
   if (modelSource === 'device') {
-    if (deviceInfo?.hasInfoMetadata && deviceInfo.classes.length > 0) {
-      return deviceInfo.classes;
+    if (deviceInfo !== null) {
+      return deviceInfo.hasInfoMetadata && deviceInfo.classes.length > 0 ? deviceInfo.classes : [];
     }
-    return [];
+    return cachedDeviceClasses;
   }
   if (modelSource === 'trained') {
     const selectedJobId = String(aiNode?.data.params.modelJobId || '');
@@ -236,6 +237,7 @@ export default function App() {
   const [isInvoking, setIsInvoking] = useState(false);
   const [latestPayload, setLatestPayload] = useState<SscmaInferencePayload | null>(null);
   const [deviceModelInfo, setDeviceModelInfo] = useState<DeviceModelInfo | null>(null);
+  const [lastKnownDeviceClasses, setLastKnownDeviceClasses] = useState<string[]>([]);
 
   // Console Logs
   const [consoleTab, setConsoleTab] = useState<ConsoleTabId>('system');
@@ -293,6 +295,11 @@ export default function App() {
           ...partial,
           updatedAt: new Date().toISOString(),
         }));
+        if (partial.hasInfoMetadata !== undefined) {
+          setLastKnownDeviceClasses(
+            partial.hasInfoMetadata && Array.isArray(partial.classes) ? partial.classes : [],
+          );
+        }
       },
       onDisconnect: () => {
         setGroveConnected(false);
@@ -484,11 +491,11 @@ export default function App() {
         generateArduinoSketch(
           nextGraph,
           nextConfig,
-          computeSketchClassNames(nextGraph, deviceModelInfo, dataset.classNames, trainingJobs),
+          computeSketchClassNames(nextGraph, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses),
         ),
       );
     },
-    [graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs],
+    [graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses],
   );
 
   const handleUndo = useCallback(() => {
@@ -513,11 +520,11 @@ export default function App() {
       generateArduinoSketch(
         prevSnap.graph,
         prevSnap.hardwareConfig,
-        computeSketchClassNames(prevSnap.graph, deviceModelInfo, dataset.classNames, trainingJobs),
+        computeSketchClassNames(prevSnap.graph, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses),
       ),
     );
     appendLog('system', `Undo: ${prevSnap.label}`, 'info');
-  }, [historyPast, graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, appendLog]);
+  }, [historyPast, graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses, appendLog]);
 
   const handleRedo = useCallback(() => {
     if (historyFuture.length === 0) return;
@@ -541,11 +548,11 @@ export default function App() {
       generateArduinoSketch(
         nextSnap.graph,
         nextSnap.hardwareConfig,
-        computeSketchClassNames(nextSnap.graph, deviceModelInfo, dataset.classNames, trainingJobs),
+        computeSketchClassNames(nextSnap.graph, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses),
       ),
     );
     appendLog('system', `Redo: ${nextSnap.label}`, 'info');
-  }, [historyFuture, graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, appendLog]);
+  }, [historyFuture, graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses, appendLog]);
 
   const handleGraphChange = (nextGraph: SerializedGraph, label = 'Edit Graph') => {
     const syncedConfig = syncTransportFromGraph(nextGraph, hardwareConfig);
@@ -1097,6 +1104,7 @@ export default function App() {
           deviceModelInfo,
           dataset.classNames,
           trainingJobs,
+          lastKnownDeviceClasses,
         ),
       );
       setInoCode(version.generatedIno);
@@ -1187,6 +1195,7 @@ export default function App() {
           deviceModelInfo,
           dataset.classNames,
           trainingJobs,
+          lastKnownDeviceClasses,
         ),
       );
       setInoCode(parsed.generatedIno);
@@ -1434,6 +1443,15 @@ export default function App() {
     buildEsRef.current = null;
     setIsCompiling(true);
     setConsoleTab('build');
+    appendLog(
+      'build',
+      `Class labels baked into sketch: ${
+        sketchClassNames.length > 0
+          ? sketchClassNames.join(', ')
+          : 'none (XIAO will auto-read AT+INFO? from Grove V2 over UART on boot)'
+      }`,
+      'info',
+    );
     appendLog('build', 'Submitting sketch to arduino-cli compiler...', 'info');
 
     try {
@@ -1973,8 +1991,8 @@ export default function App() {
   }, [groveConnected, deviceModelInfo, dataset.classNames]);
 
   const sketchClassNames = useMemo(
-    () => computeSketchClassNames(graph, deviceModelInfo, dataset.classNames, trainingJobs),
-    [graph, deviceModelInfo, dataset.classNames, trainingJobs],
+    () => computeSketchClassNames(graph, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses),
+    [graph, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses],
   );
   const sketchClassKey = sketchClassNames.join('\u0001');
 
