@@ -1591,6 +1591,7 @@ export function generateArduinoSketch(
     .map((c) => String(c).trim())
     .filter(Boolean);
   const confMin = safeInt(filterNode?.data.params.minScore ?? aiNode?.data.params.confidenceMin ?? 65, 65, 0, 100);
+  const defaultIouNms = safeInt(aiNode?.data.params.iouNms ?? 45, 45, 10, 90);
   const gpioMinScore = safeInt(gpioNode?.data.params.minScore ?? confMin, confMin, 0, 100);
   const serialBaud = safeInt(serialNode?.data.params.baudRate ?? 115200, 115200, 9600, 2000000);
   const serialIntervalMs = safeInt(serialNode?.data.params.intervalMs ?? 0, 0, 0, 60000);
@@ -1708,6 +1709,40 @@ export function generateArduinoSketch(
   lines.push('  int score;');
   lines.push('  int target;');
   lines.push('};');
+  lines.push(`int liveConfMin = ${confMin};`);
+  lines.push(`int liveIouNms = ${defaultIouNms};`);
+  lines.push('bool pendingAtCfgSync = false;');
+  lines.push('float detIoU(const DetectedObj& a, const DetectedObj& b) {');
+  lines.push('  float ax1 = a.x - a.w * 0.5f, ay1 = a.y - a.h * 0.5f;');
+  lines.push('  float ax2 = a.x + a.w * 0.5f, ay2 = a.y + a.h * 0.5f;');
+  lines.push('  float bx1 = b.x - b.w * 0.5f, by1 = b.y - b.h * 0.5f;');
+  lines.push('  float bx2 = b.x + b.w * 0.5f, by2 = b.y + b.h * 0.5f;');
+  lines.push('  float ix1 = ax1 > bx1 ? ax1 : bx1;');
+  lines.push('  float iy1 = ay1 > by1 ? ay1 : by1;');
+  lines.push('  float ix2 = ax2 < bx2 ? ax2 : bx2;');
+  lines.push('  float iy2 = ay2 < by2 ? ay2 : by2;');
+  lines.push('  float iw = ix2 - ix1; if (iw <= 0.0f) return 0.0f;');
+  lines.push('  float ih = iy2 - iy1; if (ih <= 0.0f) return 0.0f;');
+  lines.push('  float inter = iw * ih;');
+  lines.push('  float areaA = (float)a.w * (float)a.h;');
+  lines.push('  float areaB = (float)b.w * (float)b.h;');
+  lines.push('  float uni = areaA + areaB - inter;');
+  lines.push('  return uni > 0.0f ? (inter / uni) : 0.0f;');
+  lines.push('}');
+  lines.push('void applyDetNms(std::vector<DetectedObj>& dets, int iouPct) {');
+  lines.push('  if (dets.size() <= 1) return;');
+  lines.push('  float thresh = iouPct / 100.0f;');
+  lines.push('  std::sort(dets.begin(), dets.end(), [](const DetectedObj& a, const DetectedObj& b) { return a.score > b.score; });');
+  lines.push('  std::vector<DetectedObj> kept; kept.reserve(dets.size());');
+  lines.push('  for (size_t i = 0; i < dets.size(); i++) {');
+  lines.push('    bool suppress = false;');
+  lines.push('    for (size_t j = 0; j < kept.size(); j++) {');
+  lines.push('      if (dets[i].target == kept[j].target && detIoU(dets[i], kept[j]) > thresh) { suppress = true; break; }');
+  lines.push('    }');
+  lines.push('    if (!suppress) kept.push_back(dets[i]);');
+  lines.push('  }');
+  lines.push('  dets.swap(kept);');
+  lines.push('}');
 
   if (!useI2c) {
     lines.push(`// @node ${uartNode?.id ?? 'transport_uart'}`);
@@ -2214,6 +2249,17 @@ export function generateArduinoSketch(
     }
     lines.push('    server.send(200, "application/json", latestCountsJson);');
     lines.push('  });');
+    lines.push('  server.on("/api/config", HTTP_GET, []() {');
+    if (webEnableCors) {
+      lines.push('    server.sendHeader("Access-Control-Allow-Origin", "*");');
+    }
+    lines.push('    bool changed = false;');
+    lines.push('    if (server.hasArg("tscore")) { int v = server.arg("tscore").toInt(); if (v < 10) v = 10; if (v > 95) v = 95; liveConfMin = v; changed = true; }');
+    lines.push('    if (server.hasArg("tiou")) { int v = server.arg("tiou").toInt(); if (v < 10) v = 10; if (v > 90) v = 90; liveIouNms = v; changed = true; }');
+    lines.push('    if (changed) pendingAtCfgSync = true;');
+    lines.push('    String cfg = "{\\"tscore\\":" + String(liveConfMin) + ",\\"tiou\\":" + String(liveIouNms) + "}";');
+    lines.push('    server.send(200, "application/json", cfg);');
+    lines.push('  });');
     lines.push('  server.on("/", HTTP_GET, []() {');
 
     const roiJsCfg = roiNode
@@ -2230,7 +2276,7 @@ export function generateArduinoSketch(
     const drawSkeleton = Boolean(aiNode?.data.params.drawSkeleton ?? true);
     const classNamesJs = JSON.stringify(cleanClassNames).replace(/</g, '\\u003c');
     const dashboardHtml =
-      `<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>${dashboardTitleHtml}</title></head><body style='margin:0;padding:16px;font-family:Segoe UI,sans-serif;background:#faf9f8;color:#201f1e'><h3 style='margin:0 0 8px'>${dashboardTitleHtml}</h3><div id='hud' style='font:600 13px monospace;margin-bottom:8px;color:${boxColor}'>Waiting for stream...</div><canvas id='c' width='${frameW}' height='${frameH}' style='width:360px;height:360px;background:#fff;border:1px solid #d2d0ce;border-radius:6px'></canvas><script>const cv=document.getElementById('c'),cx=cv.getContext('2d'),hud=document.getElementById('hud'),img=new Image();const CN=${classNamesJs},LBL=(t,l)=>(l&&l.length)?l:(CN[t]||('class_'+t));const ROI=${roiJsCfg},LINE=${lineJsCfg},D_BOX=${drawBoxes},D_SKEL=${drawSkeleton},D_ID=${drawTrackIds},D_TR=${drawTrails},D_LN=${drawTripwire},D_ROI=${drawRoiZone},LW=${strokeWidth},BC='${boxColor}';const PL=[[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]];img.onload=()=>{cx.drawImage(img,0,0,cv.width,cv.height);draw();};let lastData=null;function draw(){if(!lastData)return;if(D_ROI&&ROI){cx.fillStyle=lastData.roi?'rgba(209,52,56,0.18)':'rgba(0,120,212,0.10)';cx.fillRect(ROI.x,ROI.y,ROI.w,ROI.h);cx.strokeStyle=lastData.roi?'#d13438':BC;cx.lineWidth=1.5;cx.strokeRect(ROI.x,ROI.y,ROI.w,ROI.h);}if(D_LN&&LINE){cx.strokeStyle='#ffb900';cx.lineWidth=2;cx.setLineDash([5,4]);cx.beginPath();if(LINE.vert){cx.moveTo(LINE.pos,0);cx.lineTo(LINE.pos,cv.height);}else{cx.moveTo(0,LINE.pos);cx.lineTo(cv.width,LINE.pos);}cx.stroke();cx.setLineDash([]);}const vb=(lastData.boxes||[]).filter(b=>b.w>=2&&b.h>=2);if(D_BOX){vb.forEach(b=>{const tx=LBL(b.target,b.label)+' '+b.score+'%';cx.strokeStyle=BC;cx.lineWidth=LW;cx.strokeRect(b.x-b.w/2,b.y-b.h/2,b.w,b.h);cx.font='bold 10px monospace';const tw=cx.measureText(tx).width+8;cx.fillStyle=BC;cx.fillRect(b.x-b.w/2,Math.max(0,b.y-b.h/2-14),tw,14);cx.fillStyle='#fff';cx.fillText(tx,b.x-b.w/2+4,Math.max(10,b.y-b.h/2-3));});(lastData.points||[]).forEach(pt=>{cx.beginPath();cx.arc(pt.x,pt.y,3.5,0,Math.PI*2);cx.fillStyle='#008272';cx.fill();});if(D_SKEL){(lastData.keypoints||[]).forEach(kp=>{PL.forEach(([a,b])=>{const p=kp[a],q=kp[b];if(p&&q){cx.beginPath();cx.moveTo(p[0],p[1]);cx.lineTo(q[0],q[1]);cx.strokeStyle='#10b981';cx.lineWidth=1.5;cx.stroke();}});kp.forEach(p=>{cx.beginPath();cx.arc(p[0],p[1],2.5,0,Math.PI*2);cx.fillStyle=BC;cx.fill();});});}(lastData.classes||[]).slice(0,3).forEach((cl,idx)=>{cx.fillStyle='#8764b8';cx.fillRect(6,cv.height-22-idx*18,128,16);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText(LBL(cl.target,cl.label)+': '+cl.score+'%',10,cv.height-10-idx*18);});}(lastData.tracks||[]).forEach(t=>{if(D_TR&&t.trail&&t.trail.length>1){cx.strokeStyle='#107c10';cx.lineWidth=1.5;cx.beginPath();t.trail.forEach((p,i)=>i?cx.lineTo(p[0],p[1]):cx.moveTo(p[0],p[1]));cx.stroke();}if(D_ID){cx.fillStyle='#107c10';cx.fillRect(t.x-14,Math.min(cv.height-14,t.y+4),30,13);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('#'+t.id,t.x-11,Math.min(cv.height-4,t.y+14));}});}setInterval(async()=>{try{const r=await fetch('${streamRoute}');lastData=await r.json();const c=lastData.counts||{};const cl=(lastData.classes||[])[0];const vb=(lastData.boxes||[]).filter(b=>b.w>=2&&b.h>=2);hud.textContent='NPU:'+(lastData.infer_ms||0)+'ms | Det:'+vb.length+(cl?' | Top '+LBL(cl.target,cl.label)+':'+cl.score+'%':'')+(c.in!==undefined?' | IN:'+c.in+' OUT:'+c.out+' Active:'+c.active:'');if(lastData.image){img.src='data:image/jpeg;base64,'+lastData.image;}else{cx.clearRect(0,0,cv.width,cv.height);draw();}}catch(e){}},${webRefreshIntervalMs});</script></body></html>`;
+      `<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>${dashboardTitleHtml}</title></head><body style='margin:0;padding:16px;font-family:Segoe UI,sans-serif;background:#faf9f8;color:#201f1e'><h3 style='margin:0 0 8px'>${dashboardTitleHtml}</h3><div id='hud' style='font:600 13px monospace;margin-bottom:8px;color:${boxColor}'>Waiting for stream...</div><canvas id='c' width='${frameW}' height='${frameH}' style='width:360px;max-width:100%;height:auto;aspect-ratio:${frameW}/${frameH};background:#fff;border:1px solid #d2d0ce;border-radius:6px;display:block'></canvas><div style='margin-top:10px;width:360px;max-width:100%;box-sizing:border-box;padding:10px 12px;background:#fff;border:1px solid #d2d0ce;border-radius:6px;font-size:12px'><div style='display:flex;justify-content:space-between;margin-bottom:4px'><span>Confidence (AT+TSCORE)</span><b id='tsv' style='font-family:monospace'>${confMin}%</b></div><input id='ts' type='range' min='10' max='95' value='${confMin}' style='width:100%;accent-color:${boxColor}'><div style='display:flex;justify-content:space-between;margin:8px 0 4px'><span>IoU NMS (AT+TIOU)</span><b id='tiv' style='font-family:monospace'>${defaultIouNms}%</b></div><input id='ti' type='range' min='10' max='90' value='${defaultIouNms}' style='width:100%;accent-color:${boxColor}'></div><script>const cv=document.getElementById('c'),cx=cv.getContext('2d'),hud=document.getElementById('hud'),ts=document.getElementById('ts'),ti=document.getElementById('ti'),tsv=document.getElementById('tsv'),tiv=document.getElementById('tiv'),img=new Image();const CN=${classNamesJs},LBL=(t,l)=>(l&&l.length)?l:(CN[t]||('class_'+t));const ROI=${roiJsCfg},LINE=${lineJsCfg},D_BOX=${drawBoxes},D_SKEL=${drawSkeleton},D_ID=${drawTrackIds},D_TR=${drawTrails},D_LN=${drawTripwire},D_ROI=${drawRoiZone},LW=${strokeWidth},BC='${boxColor}';const PL=[[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]];let cfgDirty=false,cfgT=null,lastData=null;function iou(a,b){const x1=Math.max(a.x-a.w/2,b.x-b.w/2),y1=Math.max(a.y-a.h/2,b.y-b.h/2),x2=Math.min(a.x+a.w/2,b.x+b.w/2),y2=Math.min(a.y+a.h/2,b.y+b.h/2),iw=x2-x1,ih=y2-y1;if(iw<=0||ih<=0)return 0;const it=iw*ih,un=a.w*a.h+b.w*b.h-it;return un>0?it/un:0;}function fbox(arr){const sc=+ts.value,th=+ti.value/100;const s=(arr||[]).filter(b=>Number.isFinite(b.w)&&Number.isFinite(b.h)&&b.w>=2&&b.h>=2&&b.score>=sc).sort((a,b)=>b.score-a.score);const k=[];for(const b of s){if(!k.some(o=>o.target===b.target&&iou(o,b)>th))k.push(b);}return k;}function pushCfg(){cfgDirty=true;tsv.textContent=ts.value+'%';tiv.textContent=ti.value+'%';if(lastData){if(img.complete&&img.src)cx.drawImage(img,0,0,cv.width,cv.height);else cx.clearRect(0,0,cv.width,cv.height);draw();}clearTimeout(cfgT);cfgT=setTimeout(async()=>{try{await fetch('/api/config?tscore='+ts.value+'&tiou='+ti.value);}catch(e){}finally{cfgDirty=false;}},160);}ts.oninput=pushCfg;ti.oninput=pushCfg;img.onload=()=>{cx.drawImage(img,0,0,cv.width,cv.height);draw();};function draw(){if(!lastData)return;if(D_ROI&&ROI){cx.fillStyle=lastData.roi?'rgba(209,52,56,0.18)':'rgba(0,120,212,0.10)';cx.fillRect(ROI.x,ROI.y,ROI.w,ROI.h);cx.strokeStyle=lastData.roi?'#d13438':BC;cx.lineWidth=1.5;cx.strokeRect(ROI.x,ROI.y,ROI.w,ROI.h);}if(D_LN&&LINE){cx.strokeStyle='#ffb900';cx.lineWidth=2;cx.setLineDash([5,4]);cx.beginPath();if(LINE.vert){cx.moveTo(LINE.pos,0);cx.lineTo(LINE.pos,cv.height);}else{cx.moveTo(0,LINE.pos);cx.lineTo(cv.width,LINE.pos);}cx.stroke();cx.setLineDash([]);}const vb=fbox(lastData.boxes);if(D_BOX){vb.forEach(b=>{const tx=LBL(b.target,b.label)+' '+b.score+'%';cx.strokeStyle=BC;cx.lineWidth=LW;cx.strokeRect(b.x-b.w/2,b.y-b.h/2,b.w,b.h);cx.font='bold 10px monospace';const tw=cx.measureText(tx).width+8;cx.fillStyle=BC;cx.fillRect(b.x-b.w/2,Math.max(0,b.y-b.h/2-14),tw,14);cx.fillStyle='#fff';cx.fillText(tx,b.x-b.w/2+4,Math.max(10,b.y-b.h/2-3));});(lastData.points||[]).forEach(pt=>{cx.beginPath();cx.arc(pt.x,pt.y,3.5,0,Math.PI*2);cx.fillStyle='#008272';cx.fill();});if(D_SKEL){(lastData.keypoints||[]).forEach(kp=>{PL.forEach(([a,b])=>{const p=kp[a],q=kp[b];if(p&&q){cx.beginPath();cx.moveTo(p[0],p[1]);cx.lineTo(q[0],q[1]);cx.strokeStyle='#10b981';cx.lineWidth=1.5;cx.stroke();}});kp.forEach(p=>{cx.beginPath();cx.arc(p[0],p[1],2.5,0,Math.PI*2);cx.fillStyle=BC;cx.fill();});});}(lastData.classes||[]).slice(0,3).forEach((cl,idx)=>{cx.fillStyle='#8764b8';cx.fillRect(6,cv.height-22-idx*18,128,16);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText(LBL(cl.target,cl.label)+': '+cl.score+'%',10,cv.height-10-idx*18);});}(lastData.tracks||[]).forEach(t=>{if(D_TR&&t.trail&&t.trail.length>1){cx.strokeStyle='#107c10';cx.lineWidth=1.5;cx.beginPath();t.trail.forEach((p,i)=>i?cx.lineTo(p[0],p[1]):cx.moveTo(p[0],p[1]));cx.stroke();}if(D_ID){cx.fillStyle='#107c10';cx.fillRect(t.x-14,Math.min(cv.height-14,t.y+4),30,13);cx.fillStyle='#fff';cx.font='bold 10px monospace';cx.fillText('#'+t.id,t.x-11,Math.min(cv.height-4,t.y+14));}});}setInterval(async()=>{try{const r=await fetch('${streamRoute}');lastData=await r.json();if(!cfgDirty){if(lastData.tscore!==undefined){ts.value=lastData.tscore;tsv.textContent=lastData.tscore+'%';}if(lastData.tiou!==undefined){ti.value=lastData.tiou;tiv.textContent=lastData.tiou+'%';}}const c=lastData.counts||{};const cl=(lastData.classes||[])[0];const vb=fbox(lastData.boxes);hud.textContent='NPU:'+(lastData.infer_ms||0)+'ms | Det:'+vb.length+(cl?' | Top '+LBL(cl.target,cl.label)+':'+cl.score+'%':'')+(c.in!==undefined?' | IN:'+c.in+' OUT:'+c.out+' Active:'+c.active:'');if(lastData.image){img.src='data:image/jpeg;base64,'+lastData.image;}else{cx.clearRect(0,0,cv.width,cv.height);draw();}}catch(e){}},${webRefreshIntervalMs});</script></body></html>`;
 
     lines.push(`    String html = "${escapeCppString(dashboardHtml)}";`);
     lines.push('    server.send(200, "text/html", html);');
@@ -2246,6 +2292,16 @@ export function generateArduinoSketch(
     lines.push('  server.handleClient();');
   }
 
+  if (!useI2c) {
+    lines.push('  if (pendingAtCfgSync) {');
+    lines.push('    pendingAtCfgSync = false;');
+    lines.push('    GroveSerial.print("AT+TSCORE=" + String(liveConfMin) + "\\r");');
+    lines.push('    delay(20);');
+    lines.push('    GroveSerial.print("AT+TIOU=" + String(liveIouNms) + "\\r");');
+    lines.push('    delay(20);');
+    lines.push('    while (GroveSerial.available()) GroveSerial.read();');
+    lines.push('  }');
+  }
   lines.push(`  // @node ${aiNode?.id ?? camNode?.id ?? 'ai_invoke'}`);
   lines.push(`  if (!AI.invoke(1, false, ${includeImage ? 'true' : 'false'})) {`);
   lines.push('    std::vector<DetectedObj> dets;');
@@ -2253,6 +2309,7 @@ export function generateArduinoSketch(
   if (aiNode?.data.kind === 'pose_estimation') {
     lines.push('    for (int i = 0; i < (int)AI.keypoints().size(); i++) {');
     lines.push('      auto &kp = AI.keypoints()[i];');
+    lines.push('      if ((int)kp.box.w < 2 || (int)kp.box.h < 2) continue;');
     lines.push('      dets.push_back({(int)kp.box.x, (int)kp.box.y, (int)kp.box.w, (int)kp.box.h, (int)kp.box.score, (int)kp.box.target});');
     lines.push('    }');
     lines.push('    for (int i = 0; i < (int)AI.points().size(); i++) {');
@@ -2264,6 +2321,7 @@ export function generateArduinoSketch(
   } else {
     lines.push('    for (int i = 0; i < (int)AI.boxes().size(); i++) {');
     lines.push('      auto &box = AI.boxes()[i];');
+    lines.push('      if ((int)box.w < 2 || (int)box.h < 2) continue;');
     lines.push('      dets.push_back({(int)box.x, (int)box.y, (int)box.w, (int)box.h, (int)box.score, (int)box.target});');
     lines.push('    }');
   }
@@ -2275,18 +2333,23 @@ export function generateArduinoSketch(
     lines.push('    {');
     lines.push('      std::vector<DetectedObj> kept;');
     lines.push('      for (const auto& d : dets) {');
+    lines.push('        if (d.w < 2 || d.h < 2) continue;');
     lines.push(`        if (${targetClsId} >= 0 && d.target != ${targetClsId}) continue;`);
-    lines.push(`        if (d.score < ${confMin}) continue;`);
+    lines.push('        if (d.score < liveConfMin) continue;');
     lines.push('        kept.push_back(d);');
     lines.push('      }');
-    lines.push('      std::sort(kept.begin(), kept.end(), [](const DetectedObj& a, const DetectedObj& b) { return a.score > b.score; });');
+    lines.push('      applyDetNms(kept, liveIouNms);');
     lines.push(`      if ((int)kept.size() > ${maxDets}) kept.resize(${maxDets});`);
     lines.push('      dets.swap(kept);');
     lines.push('    }');
   } else {
     lines.push('    {');
     lines.push('      std::vector<DetectedObj> kept;');
-    lines.push(`      for (const auto& d : dets) if (d.score >= ${confMin}) kept.push_back(d);`);
+    lines.push('      for (const auto& d : dets) {');
+    lines.push('        if (d.w < 2 || d.h < 2) continue;');
+    lines.push('        if (d.score >= liveConfMin) kept.push_back(d);');
+    lines.push('      }');
+    lines.push('      applyDetNms(kept, liveIouNms);');
     lines.push('      dets.swap(kept);');
     lines.push('    }');
   }
@@ -2556,6 +2619,10 @@ export function generateArduinoSketch(
     lines.push('    latestPayloadJson += String(AI.perf().inference);');
     lines.push('    latestPayloadJson += ",\\"postprocess_ms\\":";');
     lines.push('    latestPayloadJson += String(AI.perf().postprocess);');
+    lines.push('    latestPayloadJson += ",\\"tscore\\":";');
+    lines.push('    latestPayloadJson += String(liveConfMin);');
+    lines.push('    latestPayloadJson += ",\\"tiou\\":";');
+    lines.push('    latestPayloadJson += String(liveIouNms);');
     lines.push('    latestPayloadJson += ",\\"image\\":\\"";');
     if (includeImage) {
       lines.push('    latestPayloadJson += AI.last_image();');

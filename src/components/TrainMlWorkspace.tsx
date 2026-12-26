@@ -901,9 +901,10 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
             <div className="flex flex-wrap items-center gap-2 p-2.5 rounded border border-[#E1DFDD] bg-[#FAF9F8]">
               <button
                 type="button"
-                disabled={!groveConnected && !latestFrameBase64}
+                disabled={!groveConnected}
+                title={groveConnected ? 'Capture live frame from Grove Vision AI V2' : 'Connect Grove Vision AI V2 first'}
                 onClick={() => void onGrabUsbFrame(0)}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] disabled:opacity-50 whitespace-nowrap"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
               >
                 <Camera className="w-3.5 h-3.5 text-[#0078D4]" />
                 <span>Grab Grove USB Frame</span>
@@ -1503,8 +1504,8 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                   aria-label="WE2 Flash Slot Address"
                   value={flashAddress}
                   onChange={(e) => setFlashAddress(Number(e.target.value))}
-                  disabled={xmodemProgress.active}
-                  className="px-2 py-1.5 rounded border border-[#D2D0CE] bg-white text-[11px] font-mono-tabular text-[#201F1E] focus:outline-none focus:border-[#0078D4] disabled:opacity-50"
+                  disabled={!groveConnected || xmodemProgress.active}
+                  className="px-2 py-1.5 rounded border border-[#D2D0CE] bg-white text-[11px] font-mono-tabular text-[#201F1E] focus:outline-none focus:border-[#0078D4] disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {WE2_FLASH_SLOTS.map((slot) => (
                     <option key={slot.value} value={slot.value}>
@@ -1514,16 +1515,28 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                 </select>
                 <button
                   type="button"
-                  disabled={xmodemProgress.active}
+                  disabled={!groveConnected || xmodemProgress.active}
+                  title={
+                    !groveConnected
+                      ? 'Connect Grove Vision AI V2 first to flash a local model/firmware'
+                      : 'Select a local *_vela.tflite or .img file to flash'
+                  }
                   onClick={() => tfliteInputRef.current?.click()}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] disabled:opacity-50 whitespace-nowrap"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#D2D0CE] bg-white hover:border-[#0078D4] text-[11px] font-medium text-[#201F1E] disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
                 >
                   <Upload className="w-3.5 h-3.5 text-[#0078D4]" />
                   <span>Flash Local .tflite / .img</span>
                 </button>
                 <button
                   type="button"
-                  disabled={!activeJob?.tfliteVelaKey || xmodemProgress.active}
+                  disabled={!groveConnected || !activeJob?.tfliteVelaKey || xmodemProgress.active}
+                  title={
+                    !groveConnected
+                      ? 'Connect Grove Vision AI V2 first to flash model'
+                      : !activeJob?.tfliteVelaKey
+                        ? 'Train or select a compiled Vela model first'
+                        : 'Flash active Vela model to Grove Vision AI V2'
+                  }
                   onClick={() => {
                     if (activeJob?.tfliteVelaKey) {
                       void onFlashVelaModel({
@@ -1534,7 +1547,7 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                       });
                     }
                   }}
-                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium disabled:opacity-50 whitespace-nowrap"
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
                 >
                   <Zap className="w-3.5 h-3.5" />
                   <span>Flash Model to Grove V2</span>
@@ -1643,7 +1656,12 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                             </a>
                             <button
                               type="button"
-                              disabled={xmodemProgress.active}
+                              disabled={!groveConnected || xmodemProgress.active}
+                              title={
+                                !groveConnected
+                                  ? 'Connect Grove Vision AI V2 first to flash model'
+                                  : 'Flash this trained model to Grove Vision AI V2'
+                              }
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onSelectJob?.(job);
@@ -1654,7 +1672,7 @@ export const TrainMlWorkspace: React.FC<TrainMlWorkspaceProps> = ({
                                   classNames: job.classNames,
                                 });
                               }}
-                              className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[10px] font-medium disabled:opacity-50"
+                              className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[10px] font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <Zap className="w-3 h-3" />
                               <span>Flash</span>

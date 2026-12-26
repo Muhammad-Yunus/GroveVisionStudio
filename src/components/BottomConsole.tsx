@@ -247,9 +247,14 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
             <input
               type="text"
               value={commandInput}
+              disabled={!groveConnected}
               onChange={(e) => setCommandInput(e.target.value)}
-              placeholder="Send AT Command (e.g. AT+INVOKE=-1,0,0)..."
-              className="w-[180px] sm:w-[220px] xl:w-[240px] h-7 shrink-0 px-2.5 rounded border border-[#D2D0CE] bg-white text-[12px] font-mono-tabular focus:outline-none focus:border-[#0078D4]"
+              placeholder={
+                groveConnected
+                  ? 'Send AT Command (e.g. AT+INVOKE=-1,0,0)...'
+                  : 'Connect Grove Vision AI V2 to send AT commands...'
+              }
+              className="w-[180px] sm:w-[220px] xl:w-[240px] h-7 shrink-0 px-2.5 rounded border border-[#D2D0CE] bg-white text-[12px] font-mono-tabular focus:outline-none focus:border-[#0078D4] disabled:opacity-55 disabled:cursor-not-allowed"
             />
 
             <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto thin-x-scrollbar pb-[2px] -mb-[5px]">
@@ -265,10 +270,10 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
                 <button
                   key={presetCmd}
                   type="button"
-                  title={tip}
+                  title={groveConnected ? tip : 'Connect Grove Vision AI V2 first'}
                   disabled={!groveConnected}
                   onClick={() => onSendAtCommand(presetCmd, lineEnding)}
-                  className="h-7 shrink-0 inline-flex items-center px-2 rounded border border-[#E1DFDD] bg-white hover:border-[#0078D4] text-[10px] font-mono-tabular text-[#323130] disabled:opacity-45 whitespace-nowrap"
+                  className="h-7 shrink-0 inline-flex items-center px-2 rounded border border-[#E1DFDD] bg-white hover:border-[#0078D4] text-[10px] font-mono-tabular text-[#323130] disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
                 >
                   {presetCmd}
                 </button>
@@ -278,8 +283,9 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
             <div className="flex items-center gap-1.5 shrink-0 pl-2 border-l border-[#E1DFDD] bg-[#FAF9F8]">
               <select
                 value={lineEnding}
+                disabled={!groveConnected}
                 onChange={(e) => setLineEnding(e.target.value as LineEnding)}
-                className="h-7 px-2 rounded border border-[#D2D0CE] bg-white text-[11px] text-[#323130] whitespace-nowrap"
+                className="h-7 px-2 rounded border border-[#D2D0CE] bg-white text-[11px] text-[#323130] disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
               >
                 <option value="nlcr">NL & CR</option>
                 <option value="nl">Newline</option>
@@ -289,7 +295,9 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
 
               <button
                 type="submit"
-                className="h-7 flex items-center gap-1.5 px-3 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium whitespace-nowrap"
+                disabled={!groveConnected}
+                title={groveConnected ? 'Send AT command' : 'Connect Grove Vision AI V2 first'}
+                className="h-7 flex items-center gap-1.5 px-3 rounded bg-[#0078D4] hover:bg-[#106EBE] text-white text-[12px] font-medium disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
               >
                 <Send className="w-3 h-3" />
                 <span>Send</span>

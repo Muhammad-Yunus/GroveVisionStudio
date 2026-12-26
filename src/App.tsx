@@ -32,6 +32,8 @@ import {
   Undo2,
   Redo2,
   History,
+  ChevronDown,
+  Zap,
 } from 'lucide-react';
 import { DeviceDigitalTwin } from './components/DeviceDigitalTwin';
 import { NodeFlowEditor } from './components/NodeFlowEditor';
@@ -1592,9 +1594,37 @@ export default function App() {
     }
   };
 
+  const handleFlashXiaoOnly = async () => {
+    if (isCompiling || isFlashingXiaoRef.current) {
+      appendLog('build', 'A firmware compile or flash operation is already in progress.', 'warn');
+      return;
+    }
+    if (!xiaoConnected || !espMonitorRef.current) {
+      appendLog('build', 'Connect XIAO ESP32S3 via USB before flashing firmware.', 'warn');
+      setConsoleTab('build');
+      return;
+    }
+    if (latestBuild?.status !== 'succeeded' || !latestBuild.appBinKey) {
+      appendLog('build', 'No compiled firmware artifact yet. Run Compile first.', 'warn');
+      setConsoleTab('build');
+      return;
+    }
+    setConsoleTab('build');
+    await flashCompiledBuildToXiao({
+      bootloaderKey: latestBuild.bootloaderKey,
+      partitionsKey: latestBuild.partitionsKey,
+      appBinKey: latestBuild.appBinKey,
+    });
+  };
+
   const handleDeployAndFlash = async () => {
     if (isCompiling || isFlashingXiaoRef.current) {
       appendLog('build', 'Firmware deploy is already running.', 'warn');
+      return;
+    }
+    if (!xiaoConnected || !espMonitorRef.current) {
+      appendLog('build', 'Connect XIAO ESP32S3 via USB before deploying & flashing firmware.', 'warn');
+      setConsoleTab('build');
       return;
     }
     if (
@@ -2366,21 +2396,111 @@ export default function App() {
             <span>AI</span>
           </button>
 
-          <button
-            type="button"
-            disabled={isCompiling || isFlashingXiao}
-            onClick={() => void handleDeployAndFlash()}
-            title="Deploy & Flash"
-            className="flex items-center gap-1.5 px-3 py-1 rounded bg-white hover:bg-[#EFF6FC] active:bg-[#DEECF9] text-[#005A9E] text-[12px] font-semibold disabled:opacity-60 whitespace-nowrap shadow-xs"
-          >
-            <Rocket className="w-3.5 h-3.5" />
-            <span>{isCompiling ? 'Compiling...' : isFlashingXiao ? 'Flashing...' : 'Deploy'}</span>
-          </button>
+          {/* Split Deploy button: main Deploy & Flash + dropdown (Compile / Flash) */}
+          <div className="relative flex items-center shrink-0">
+            <div className="flex items-stretch rounded overflow-hidden shadow-xs">
+              <button
+                type="button"
+                disabled={!xiaoConnected || isCompiling || isFlashingXiao}
+                onClick={() => {
+                  setOpenMenu(null);
+                  void handleDeployAndFlash();
+                }}
+                title={
+                  !xiaoConnected
+                    ? 'Connect XIAO ESP32S3 first to Deploy & Flash'
+                    : 'Compile (if needed) & Flash firmware to XIAO ESP32S3'
+                }
+                className="flex items-center gap-1.5 pl-3 pr-2.5 py-1 bg-white hover:bg-[#EFF6FC] active:bg-[#DEECF9] text-[#005A9E] text-[12px] font-semibold disabled:opacity-55 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                <Rocket className="w-3.5 h-3.5" />
+                <span>{isCompiling ? 'Compiling...' : isFlashingXiao ? 'Flashing...' : 'Deploy'}</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Deploy options"
+                title="More firmware actions (Compile / Flash)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpenMenu(openMenu === 'deploy' ? null : 'deploy');
+                }}
+                className="flex items-center justify-center px-1.5 py-1 bg-white hover:bg-[#EFF6FC] active:bg-[#DEECF9] text-[#005A9E] border-l border-[#C7E0F4]"
+              >
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform ${openMenu === 'deploy' ? 'rotate-180' : ''}`}
+                />
+              </button>
+            </div>
+
+            {openMenu === 'deploy' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-0 top-full mt-1 w-60 bg-white border border-[#E1DFDD] rounded shadow-lg py-1 z-50"
+              >
+                <button
+                  type="button"
+                  disabled={isCompiling || isFlashingXiao}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    void compileFirmware(false);
+                  }}
+                  className="group w-full flex items-start gap-2.5 text-left px-3 py-2 text-[12px] text-[#201F1E] hover:bg-[#EFF6FC] hover:text-[#005A9E] disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  <Hammer className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[#605E5C] group-hover:text-[#005A9E]" />
+                  <div className="min-w-0">
+                    <div className="font-medium leading-tight">Compile</div>
+                    <div className="text-[10px] text-[#605E5C] leading-tight mt-0.5">
+                      Build .bin only (arduino-cli)
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    !xiaoConnected ||
+                    latestBuild?.status !== 'succeeded' ||
+                    !latestBuild.appBinKey ||
+                    isCompiling ||
+                    isFlashingXiao
+                  }
+                  onClick={() => {
+                    setOpenMenu(null);
+                    void handleFlashXiaoOnly();
+                  }}
+                  className="group w-full flex items-start gap-2.5 text-left px-3 py-2 text-[12px] text-[#201F1E] hover:bg-[#EFF6FC] hover:text-[#005A9E] disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  <Zap className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[#605E5C] group-hover:text-[#005A9E]" />
+                  <div className="min-w-0">
+                    <div className="font-medium leading-tight">Flash</div>
+                    <div className="text-[10px] text-[#605E5C] leading-tight mt-0.5">
+                      {!xiaoConnected
+                        ? 'Connect XIAO ESP32S3 first'
+                        : latestBuild?.status !== 'succeeded' || !latestBuild.appBinKey
+                          ? 'Compile firmware first'
+                          : latestBuild.sourceIno !== inoCode
+                            ? 'Flash last compiled build (sketch changed)'
+                            : 'Flash compiled .bin to XIAO ESP32S3'}
+                    </div>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
+            disabled={!groveConnected || xmodemProgress.active}
             onClick={() => void handleRunToggle()}
-            className={`flex items-center gap-1 px-2.5 py-1 rounded border text-[12px] font-medium whitespace-nowrap ${
+            title={
+              !groveConnected
+                ? 'Connect Grove Vision AI V2 to start/stop inference'
+                : xmodemProgress.active
+                  ? 'Wait for Grove Vision V2 XMODEM flash to finish'
+                  : isInvoking
+                    ? 'Stop live inference (AT+BREAK)'
+                    : 'Start live inference (AT+INVOKE=-1,0,0)'
+            }
+            className={`flex items-center gap-1 px-2.5 py-1 rounded border text-[12px] font-medium whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
               isInvoking
                 ? 'border-[#F1707B] bg-[#FDE7E9] text-[#A4262C]'
                 : 'border-white/25 bg-white/15 hover:bg-white/25 text-white'
