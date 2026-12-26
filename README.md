@@ -147,7 +147,7 @@ flowchart LR
 ### Runtime Flow
 1. **Graph -> Firmware**: Editing nodes or choosing a preset in `NodeFlowEditor` deterministically updates the C++17 Arduino sketch (`arduinoGenerator.ts`) and synchronizes UART/I2C pin mappings on `DeviceDigitalTwin`.
 2. **Firmware Compile & Flash**: Clicking **Deploy & Flash** sends the `.ino` source to `POST /api/firmware/compile`, compiles via `arduino-cli` (`esp32:esp32:XIAO_ESP32S3`), streams build logs over SSE, stores `bootloader.bin` / `partitions.bin` / `sketch.ino.bin` / `build.log` inside `.data/projects/<projectId>/firmware/builds/<buildId>/`, and flashes the XIAO ESP32S3 directly from Chrome/Edge via `esptool-js`.
-3. **Training & Vela Compilation**: Annotated COCO samples are persisted to SQLite + `.data/projects/<projectId>/datasets/<datasetId>/`, then `train_sscma.py` executes real **ModelAssistant** training, structured pruning, TFLite INT8 quantization, and `vela` NPU compilation (`--accelerator-config ethos-u55-64`). The resulting `*_vela.tflite` is saved in `.data/projects/<projectId>/models/<jobId>/` and flashed to Grove Vision AI V2 via **XMODEM-1K**.
+3. **Training & Vela Compilation**: Annotated COCO samples are persisted to SQLite + `.data/projects/<projectId>/datasets/<datasetId>/`, then `train_sscma.py` executes real **ModelAssistant** training, structured pruning, simplified ONNX export, **TensorFlow-backed INT8 quantization** (`onnx2tf==2.6.8 --tflite_backend tf_converter` in an isolated `.venv-tf-export` / `venv_tf_export` environment to prevent `flatbuffer_direct` corruption on Grove Vision AI V2 and `flatbuffers` version conflicts), and **`ethos-u-vela==4.2.0`** NPU compilation (`--accelerator-config ethos-u55-64`). The resulting `*_vela.tflite` is saved in `.data/projects/<projectId>/models/<jobId>/` and flashed to Grove Vision AI V2 via **XMODEM-1K**.
 
 ---
 
@@ -160,7 +160,7 @@ flowchart LR
 | **Hardware Protocols** | WebSerial API, `esptool-js`, custom XMODEM-1K flasher, SSCMA AT Protocol (`AT+INVOKE`, `AT+TSCORE`, `AT+TIOU`) |
 | **Backend Server** | Node.js 22, Express 4, Server-Sent Events (SSE), `tsx`, Vite 8 |
 | **Database & Storage** | SQLite (`better-sqlite3` + Drizzle ORM), 1:1 Local Project Folders (`PROJECTS_DIR`, default `./.data/projects`) |
-| **Edge ML & Firmware** | Seeed-Studio/ModelAssistant (SSCMA), PyTorch, TensorFlow Lite INT8, `ethos-u-vela`, `arduino-cli` |
+| **Edge ML & Firmware** | Seeed-Studio/ModelAssistant (SSCMA), PyTorch, TensorFlow + `onnx2tf==2.6.8` (`tf_converter` INT8), `ethos-u-vela==4.2.0`, `arduino-cli` |
 | **Optional AI Helper** | Google Gemini (`@google/genai`) server-side proxy |
 
 ---
@@ -169,7 +169,7 @@ flowchart LR
 
 ### Prerequisites
 - **Node.js 20+** (Node 22 LTS recommended) & `npm`
-- **Python 3.10+** (with PyTorch, `ethos-u-vela`, `onnx2tf`, and `ModelAssistant` if running ML training locally)
+- **Python 3.10+** (3.12 recommended for local ML training using two isolated venvs: `.venv-sscma` with PyTorch + `ModelAssistant` + `ethos-u-vela==4.2.0` + `flatbuffers==24.3.25`, and `.venv-tf-export` with TensorFlow + `onnx2tf==2.6.8` `tf_converter`; auto-discovered or configured via `TF_EXPORT_PYTHON`)
 - **`arduino-cli`** with `esp32:esp32` core, `ArduinoJson`, and `Seeed Arduino SSCMA` library (if compiling firmware locally)
 - Chromium-based browser (**Chrome** or **Edge**) over **HTTPS** or `http://localhost` for WebSerial access
 
@@ -200,14 +200,14 @@ flowchart LR
    ```
 
 ### Windows PowerShell Setup & Diagnostics
-Run the interactive Windows installer script to check system diagnostics, confirm each missing dependency before installation (Git, Node.js 22 LTS, optional VS 2022 C++ Build Tools, Arduino CLI + `esp32:esp32` + `ArduinoJson` + `Seeed Arduino SSCMA`, optional Python 3.12 + ModelAssistant + Vela), verify `npm install` / `lint` / `build` / SQLite / smoke compile, and capture detailed redacted logs:
+Run the interactive Windows installer script to check system diagnostics, confirm each missing dependency before installation (Git, Node.js 22 LTS, optional VS 2022 C++ Build Tools, Arduino CLI + `esp32:esp32` + `ArduinoJson` + `Seeed Arduino SSCMA`, optional Python 3.12 + ModelAssistant + isolated **`.venv-sscma`** [`ethos-u-vela==4.2.0`, `flatbuffers==24.3.25`] & **`.venv-tf-export`** [TensorFlow + `onnx2tf==2.6.8` `tf_converter`]), clean up any legacy `flatbuffer_direct` packages when upgrading existing venvs, write `SSCMA_DIR` / `SSCMA_PYTHON` / `TF_EXPORT_PYTHON` / `VELA_PATH` into `.env`, verify `npm install` / `lint` / `build` / SQLite / smoke compile, and capture detailed redacted logs:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup-windows.ps1
 ```
 
 Useful flags:
-- `-SkipML`: Skip optional Python / SSCMA / Arm Ethos-U Vela installation (~2–4 GB)
+- `-SkipML`: Skip optional Python / SSCMA / TF Export / Arm Ethos-U Vela installation (~3–5 GB)
 - `-SkipArduino`: Skip Arduino CLI & ESP32-S3 core installation
 - `-SetupOnly`: Verify and build without launching the server
 - `-StartServer`: Launch the server and poll `/api/health` immediately
@@ -216,7 +216,7 @@ Useful flags:
 
 All installer logs, PowerShell transcripts, and rotating JSONL runtime server logs are written to `.data/logs/` (secrets redacted automatically).
 
-`setup-windows.ps1` records only newly installed dependencies in `.data/install-manifest.json`. To cleanly uninstall without touching pre-existing system tools (like existing Python, Node.js, Git, or VS Build Tools):
+`setup-windows.ps1` records only newly installed dependencies in `.data/install-manifest.json`. To cleanly uninstall (including `.venv-sscma` and `.venv-tf-export`) without touching pre-existing system tools (like existing Python, Node.js, Git, or VS Build Tools):
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall-windows.ps1 -DryRun   # preview only
 powershell -ExecutionPolicy Bypass -File .\uninstall-windows.ps1           # interactive safe uninstall
@@ -238,8 +238,8 @@ WebSerial (`navigator.serial`) requires an HTTPS origin when accessed remotely. 
 3. Run the notebook cells sequentially:
    - Installs **Node.js 22 LTS** and runs `NPM_CONFIG_PRODUCTION=false npm install --include=dev --legacy-peer-deps`
    - Installs **`arduino-cli`**, the `esp32:esp32` board core, `ArduinoJson`, and **`Seeed Arduino SSCMA`** (with XIAO ESP32S3 smoke compile)
-   - Clones **Seeed-Studio/ModelAssistant** (`SSCMA`), installs `onnx2tf` + **`ethos-u-vela`**, and verifies Python worker imports (`server/workers/train_sscma.py`)
-   - Bootstraps `.env`, validates `npm run lint && npm run build`, and starts the production Express + worker server (`npm start` on port `3000`)
+   - Clones **Seeed-Studio/ModelAssistant** (`SSCMA`), sets up isolated **`/content/venv_sscma`** (`ethos-u-vela==4.2.0`, `flatbuffers==24.3.25`) and **`/content/venv_tf_export`** (`onnx2tf==2.6.8` `tf_converter`, reusing Colab's preinstalled TensorFlow), removes any legacy `flatbuffer_direct` packages, and verifies Python worker imports (`server/workers/train_sscma.py`)
+   - Bootstraps `.env`, validates `npm run lint && npm run build`, and starts the production Express + worker server (`npm start` on port `3000`, passing `TF_EXPORT_PYTHON` and `VELA_PATH`)
    - Launches a **`pyngrok`** HTTPS tunnel and prints the public `https://*.ngrok-free.app` IDE URL.
 
 ### Option B: Cloudflare Tunnel on Colab / Linux GPU Server
@@ -250,4 +250,6 @@ chmod +x colab_setup.sh
 # Or install & verify everything without starting the tunnel:
 ./colab_setup.sh --setup-only
 ```
-This provisions Node 22+, `arduino-cli` + smoke-compile, `ModelAssistant` + `ethos-u-vela`, `.env`, builds & verifies the app, starts the Express server on port `3000` (with `/api/health` readiness check), and exposes an HTTPS `trycloudflare.com` URL.
+This provisions Node 22+, `arduino-cli` + smoke-compile, `ModelAssistant` + isolated `venv_sscma` (`ethos-u-vela==4.2.0`) & `venv_tf_export` (`onnx2tf==2.6.8` `tf_converter` — reuses system TensorFlow on Colab, or installs TensorFlow on standard Linux hosts), `.env`, builds & verifies the app, starts the Express server on port `3000` (with `/api/health` readiness check), and exposes an HTTPS `trycloudflare.com` URL.
+
+> **Upgrading from an earlier clone?** After `git pull`, re-run **Colab Cell 3 & Cell 6** (or `./colab_setup.sh --setup-only` on Linux, or `.\setup-windows.ps1` on Windows) once to create the isolated `tf_converter` environment and clean up legacy `flatbuffer_direct` packages.
