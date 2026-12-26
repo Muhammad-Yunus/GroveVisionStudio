@@ -419,7 +419,16 @@ function boxIoU(a: RawBox, b: RawBox): number {
 }
 
 function applyClientNms(boxes: RawBox[], confMin: number, iouThresholdPct: number): RawBox[] {
-  const filtered = boxes.filter((b) => b[4] >= confMin).sort((a, b) => b[4] - a[4]);
+  const filtered = boxes
+    .filter(
+      (b) =>
+        b[4] >= confMin &&
+        Number.isFinite(b[2]) &&
+        Number.isFinite(b[3]) &&
+        b[2] >= 2 &&
+        b[3] >= 2,
+    )
+    .sort((a, b) => b[4] - a[4]);
   const iouThresh = iouThresholdPct / 100;
   const kept: RawBox[] = [];
   for (const cand of filtered) {
