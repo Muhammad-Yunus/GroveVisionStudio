@@ -1679,6 +1679,25 @@ export function generateArduinoSketch(
   lines.push('  int score;');
   lines.push('  int target;');
   lines.push('};');
+  if (enableTracker) {
+    lines.push('struct TrackedObj {');
+    lines.push('  bool active = false;');
+    lines.push('  uint32_t id = 0;');
+    lines.push('  float x = 0, y = 0;');
+    lines.push('  float prevX = 0, prevY = 0;');
+    lines.push('  float w = 0, h = 0;');
+    lines.push('  float vx = 0, vy = 0;');
+    lines.push('  int target = 0;');
+    lines.push('  int score = 0;');
+    lines.push('  uint16_t age = 0;');
+    lines.push('  uint16_t missed = 0;');
+    lines.push('  bool countedIn = false;');
+    lines.push('  bool countedOut = false;');
+    lines.push('  int16_t trailX[8];');
+    lines.push('  int16_t trailY[8];');
+    lines.push('  uint8_t trailLen = 0;');
+    lines.push('};');
+  }
   lines.push('std::vector<String> runtimeClassNames;');
   lines.push('String classLabel(int target) {');
   lines.push('  if (target >= 0 && target < (int)runtimeClassNames.size() && runtimeClassNames[target].length() > 0) return runtimeClassNames[target];');
@@ -1875,23 +1894,6 @@ export function generateArduinoSketch(
   if (enableTracker) {
     lines.push(`// @node ${trackerNode?.id ?? counterNode?.id ?? 'tracker'}`);
     lines.push(`static const int MAX_TRACKS = ${maxTracks};`);
-    lines.push('struct TrackedObj {');
-    lines.push('  bool active = false;');
-    lines.push('  uint32_t id = 0;');
-    lines.push('  float x = 0, y = 0;');
-    lines.push('  float prevX = 0, prevY = 0;');
-    lines.push('  float w = 0, h = 0;');
-    lines.push('  float vx = 0, vy = 0;');
-    lines.push('  int target = 0;');
-    lines.push('  int score = 0;');
-    lines.push('  uint16_t age = 0;');
-    lines.push('  uint16_t missed = 0;');
-    lines.push('  bool countedIn = false;');
-    lines.push('  bool countedOut = false;');
-    lines.push('  int16_t trailX[8];');
-    lines.push('  int16_t trailY[8];');
-    lines.push('  uint8_t trailLen = 0;');
-    lines.push('};');
     lines.push('TrackedObj tracks[MAX_TRACKS];');
     lines.push('uint32_t nextTrackId = 1;');
     lines.push(`const float TRACKER_IOU_MIN = ${(trackerIouPct / 100).toFixed(2)}f;`);
