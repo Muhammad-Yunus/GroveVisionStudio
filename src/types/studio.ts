@@ -146,6 +146,51 @@ export interface AiDryRunResult {
   resolvedProblems: string[];
 }
 
+export interface AiAgentToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface AiAgentToolResultPayload {
+  call_id: string;
+  name: string;
+  result: string;
+  is_error?: boolean;
+}
+
+export interface AiAgentStepTrace {
+  id: string;
+  toolName: string;
+  argsSummary: string;
+  rawArgs: Record<string, unknown>;
+  status: 'running' | 'awaiting_approval' | 'succeeded' | 'failed' | 'rejected' | 'skipped';
+  resultSummary?: string;
+  rawResult?: string;
+  requiresConfirmation?: boolean;
+}
+
+export interface AiAgentStepResponse {
+  interactionId: string | null;
+  assistantText: string;
+  toolCalls: AiAgentToolCall[];
+  done: boolean;
+  model: string;
+}
+
+export interface AiCompileResult {
+  status: 'succeeded' | 'failed';
+  buildId?: string;
+  compilerLogTail: string;
+  errors: string[];
+  flashSizeBytes?: number;
+}
+
+export interface AiFlashResult {
+  ok: boolean;
+  message: string;
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;

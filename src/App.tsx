@@ -45,7 +45,7 @@ import { CodeEditorPane } from './components/CodeEditorPane';
 import { TrainMlWorkspace } from './components/TrainMlWorkspace';
 import { RightDebugPane } from './components/RightDebugPane';
 import { BottomConsole } from './components/BottomConsole';
-import { AiAssistantDrawer } from './components/AiAssistantDrawer';
+import { AiAssistantDrawer, type AiAgentToolHandlers } from './components/AiAssistantDrawer';
 import { VersionHistoryModal } from './components/VersionHistoryModal';
 import {
   NODE_CATALOG,
@@ -56,9 +56,11 @@ import {
   getAllowedConnectionRule,
   getNodeRuntimeTarget,
   getPresetGraph,
+  getSuggestedNextBlocks,
   inferEdgeContract,
   nodeAcceptsIncoming,
   nodeAllowsOutgoing,
+  redactSecretsInIno,
   sanitizeNodeParams,
   suggestNodePosition,
   validateExecutionGraph,
@@ -72,7 +74,9 @@ import {
 } from './hardware/xmodemFlasher';
 import { flashXiaoEsp32S3, type EspBinaryPart } from './hardware/espFlasher';
 import type {
+  AiCompileResult,
   AiDryRunResult,
+  AiFlashResult,
   ConsoleLogEntry,
   ConsoleTabId,
   DatasetRecord,
@@ -208,6 +212,7 @@ export default function App() {
     graph: SerializedGraph;
     hardwareConfig: HardwareConfig;
     label: string;
+    inoCode?: string;
   };
   const [historyPast, setHistoryPast] = useState<HistorySnapshot[]>([]);
   const [historyFuture, setHistoryFuture] = useState<HistorySnapshot[]>([]);
@@ -289,6 +294,7 @@ export default function App() {
   // Menus & Drawers
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [aiAgentRunning, setAiAgentRunning] = useState(false);
   const [colabModalOpen, setColabModalOpen] = useState(false);
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [copiedColabCmd, setCopiedColabCmd] = useState(false);
@@ -577,7 +583,7 @@ export default function App() {
     setHistoryPast((p) => p.slice(0, -1));
     setHistoryFuture((f) => [
       ...f.slice(-49),
-      { graph, hardwareConfig, label: prevSnap.label },
+      { graph, hardwareConfig, label: prevSnap.label, inoCode },
     ]);
     setGraph(prevSnap.graph);
     setHasUnsavedChanges(true);
@@ -588,15 +594,23 @@ export default function App() {
     setSelectedEdgeId((cur) =>
       cur && prevSnap.graph.edges.some((e) => e.id === cur) ? cur : null,
     );
-    applyGeneratedIno(
-      generateArduinoSketch(
-        prevSnap.graph,
-        prevSnap.hardwareConfig,
-        computeSketchClassNames(prevSnap.graph, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses),
-      ),
-    );
+    const nextIno =
+      prevSnap.inoCode !== undefined
+        ? prevSnap.inoCode
+        : generateArduinoSketch(
+            prevSnap.graph,
+            prevSnap.hardwareConfig,
+            computeSketchClassNames(
+              prevSnap.graph,
+              deviceModelInfo,
+              dataset.classNames,
+              trainingJobs,
+              lastKnownDeviceClasses,
+            ),
+          );
+    applyGeneratedIno(nextIno);
     appendLog('system', `Undo: ${prevSnap.label}`, 'info');
-  }, [historyPast, graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses, appendLog]);
+  }, [historyPast, graph, hardwareConfig, inoCode, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses, appendLog]);
 
   const handleRedo = useCallback(() => {
     if (historyFuture.length === 0) return;
@@ -605,7 +619,7 @@ export default function App() {
     setHistoryFuture((f) => f.slice(0, -1));
     setHistoryPast((p) => [
       ...p.slice(-49),
-      { graph, hardwareConfig, label: nextSnap.label },
+      { graph, hardwareConfig, label: nextSnap.label, inoCode },
     ]);
     setGraph(nextSnap.graph);
     setHasUnsavedChanges(true);
@@ -616,15 +630,23 @@ export default function App() {
     setSelectedEdgeId((cur) =>
       cur && nextSnap.graph.edges.some((e) => e.id === cur) ? cur : null,
     );
-    applyGeneratedIno(
-      generateArduinoSketch(
-        nextSnap.graph,
-        nextSnap.hardwareConfig,
-        computeSketchClassNames(nextSnap.graph, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses),
-      ),
-    );
+    const nextIno =
+      nextSnap.inoCode !== undefined
+        ? nextSnap.inoCode
+        : generateArduinoSketch(
+            nextSnap.graph,
+            nextSnap.hardwareConfig,
+            computeSketchClassNames(
+              nextSnap.graph,
+              deviceModelInfo,
+              dataset.classNames,
+              trainingJobs,
+              lastKnownDeviceClasses,
+            ),
+          );
+    applyGeneratedIno(nextIno);
     appendLog('system', `Redo: ${nextSnap.label}`, 'info');
-  }, [historyFuture, graph, hardwareConfig, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses, appendLog]);
+  }, [historyFuture, graph, hardwareConfig, inoCode, applyGeneratedIno, deviceModelInfo, dataset.classNames, trainingJobs, lastKnownDeviceClasses, appendLog]);
 
   const handleGraphChange = (nextGraph: SerializedGraph, label = 'Edit Graph') => {
     if (isPresetMode) return;
@@ -873,35 +895,6 @@ export default function App() {
       };
     },
     [],
-  );
-
-  const handlePreviewAiGraphActions = useCallback(
-    (actions: GraphActionProposal[]): AiDryRunResult => {
-      const { nextGraph: _ng, ...summary } = simulateAiGraphActions(graph, actions);
-      return summary;
-    },
-    [graph, simulateAiGraphActions],
-  );
-
-  const handleApplyAiGraphActions = useCallback(
-    (actions: GraphActionProposal[]): { applied: number; skipped: string[] } => {
-      if (isPresetMode) {
-        appendLog('system', 'Read-only preset cannot be modified. Save As Project first.', 'warn');
-        return { applied: 0, skipped: ['Read-only preset mode is active — Save As Project first.'] };
-      }
-      const result = simulateAiGraphActions(graph, actions);
-      if (result.applied > 0) {
-        const syncedConfig = syncTransportFromGraph(result.nextGraph, hardwareConfig);
-        commitGraphState(result.nextGraph, syncedConfig, 'AI Graph Update');
-        appendLog(
-          'system',
-          `Applied ${result.applied} AI graph change(s). Press Ctrl+Z to undo.`,
-          'success',
-        );
-      }
-      return { applied: result.applied, skipped: result.skipped };
-    },
-    [isPresetMode, graph, hardwareConfig, simulateAiGraphActions, syncTransportFromGraph, commitGraphState, appendLog],
   );
 
   // Global Undo/Redo + Delete shortcuts (skipped while typing in inputs, Monaco, or read-only preset mode)
@@ -2508,6 +2501,615 @@ export default function App() {
     trainingJobs,
   ]);
 
+  const liveAgentStateRef = useRef({
+    graph,
+    hardwareConfig,
+    inoCode,
+    knowledgeGraph,
+    logs,
+    graphValidation,
+    isPresetMode,
+    xiaoConnected,
+    groveConnected,
+    latestBuild,
+    historyPast,
+    historyFuture,
+    activeProjectId,
+    isCompiling,
+    deviceModelInfo,
+    datasetClassNames: dataset.classNames,
+    trainingJobs,
+    lastKnownDeviceClasses,
+  });
+  liveAgentStateRef.current = {
+    graph,
+    hardwareConfig,
+    inoCode,
+    knowledgeGraph,
+    logs,
+    graphValidation,
+    isPresetMode,
+    xiaoConnected,
+    groveConnected,
+    latestBuild,
+    historyPast,
+    historyFuture,
+    activeProjectId,
+    isCompiling,
+    deviceModelInfo,
+    datasetClassNames: dataset.classNames,
+    trainingJobs,
+    lastKnownDeviceClasses,
+  };
+
+  const compileFirmwareForAgent = useCallback(async (signal?: AbortSignal): Promise<AiCompileResult> => {
+    const st = liveAgentStateRef.current;
+    if (st.isPresetMode) {
+      return {
+        status: 'failed',
+        compilerLogTail: 'Read-only preset mode is active. Save As Project first before compiling.',
+        errors: ['Read-only preset mode is active.'],
+      };
+    }
+    if (signal?.aborted) {
+      return {
+        status: 'failed',
+        compilerLogTail: 'Compile cancelled by user.',
+        errors: ['Cancelled by user.'],
+      };
+    }
+    if (st.isCompiling || isFlashingXiaoRef.current) {
+      return {
+        status: 'failed',
+        compilerLogTail: 'Another compile or flash operation is already in progress.',
+        errors: ['Build or flash already in progress.'],
+      };
+    }
+
+    buildEsRef.current?.close();
+    buildEsRef.current = null;
+    setIsCompiling(true);
+    liveAgentStateRef.current.isCompiling = true;
+    setConsoleTab('build');
+    const classLabels = computeSketchClassNames(
+      st.graph,
+      st.deviceModelInfo,
+      st.datasetClassNames,
+      st.trainingJobs,
+      st.lastKnownDeviceClasses,
+    );
+    appendLog(
+      'build',
+      `[AI Agent] Class labels baked into sketch: ${
+        classLabels.length > 0
+          ? classLabels.join(', ')
+          : 'none (XIAO will auto-read AT+INFO? from Grove V2 over UART on boot)'
+      }`,
+      'info',
+    );
+    appendLog('build', '[AI Agent] Submitting sketch to arduino-cli compiler...', 'info');
+
+    const collectedLines: string[] = [];
+    const errorLines: string[] = [];
+    const SSE_TIMEOUT_MS = 10 * 60 * 1000 + 15_000;
+    try {
+      const resp = await fetch('/api/firmware/compile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        body: JSON.stringify({
+          projectId: st.activeProjectId,
+          sourceIno: st.inoCode,
+        }),
+      });
+      const data = (await resp.json()) as { buildId?: string; channel?: string; error?: string };
+      if (!resp.ok || !data.buildId || !data.channel) {
+        throw new Error(data.error || 'Compilation request failed');
+      }
+
+      const buildId = data.buildId;
+      return await new Promise<AiCompileResult>((resolve) => {
+        const es = new EventSource(`/api/events/${encodeURIComponent(data.channel!)}`);
+        buildEsRef.current = es;
+        let finished = false;
+        let timeoutId: number | undefined;
+
+        const onAbort = () => {
+          if (finished) return;
+          appendLog('build', '[AI Agent] Stopped waiting for build stream (user cancelled).', 'warn');
+          errorLines.push('Cancelled by user.');
+          void finish('failed');
+        };
+
+        const finish = async (status: 'succeeded' | 'failed') => {
+          if (finished) return;
+          finished = true;
+          if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+          signal?.removeEventListener('abort', onAbort);
+          es.close();
+          if (buildEsRef.current === es) buildEsRef.current = null;
+          setIsCompiling(false);
+          liveAgentStateRef.current.isCompiling = false;
+          let flashSizeBytes: number | undefined;
+          let serverLog = '';
+          const bResp = await fetch(`/api/firmware/builds/${encodeURIComponent(buildId)}`).catch(() => null);
+          if (bResp?.ok) {
+            const bData = (await bResp.json()) as { build: FirmwareBuildRecord };
+            setLatestBuild(bData.build);
+            liveAgentStateRef.current.latestBuild = bData.build;
+            flashSizeBytes = bData.build.flashSizeBytes;
+            serverLog = bData.build.compilerLog || '';
+          }
+          const combined = (collectedLines.join('\n') || serverLog).slice(-3500);
+          const derivedErrors =
+            errorLines.length > 0
+              ? errorLines.slice(-15)
+              : status === 'failed'
+                ? combined
+                    .split('\n')
+                    .filter((l) => /error:|fatal error:|undefined reference|does not name/i.test(l))
+                    .slice(-15)
+                : [];
+          resolve({
+            status,
+            buildId,
+            compilerLogTail: combined,
+            errors: derivedErrors,
+            flashSizeBytes,
+          });
+        };
+
+        timeoutId = window.setTimeout(() => {
+          if (finished) return;
+          appendLog('build', '[AI Agent] Timed out waiting for arduino-cli build stream.', 'error');
+          errorLines.push('Timed out waiting for arduino-cli build completion.');
+          void finish('failed');
+        }, SSE_TIMEOUT_MS);
+
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        es.addEventListener('log', (evt) => {
+          const parsed = JSON.parse((evt as MessageEvent).data) as {
+            line: string;
+            level?: 'info' | 'error' | 'success';
+          };
+          collectedLines.push(parsed.line);
+          if (
+            parsed.level === 'error' ||
+            /error:|fatal error:|undefined reference|does not name/i.test(parsed.line)
+          ) {
+            errorLines.push(parsed.line);
+          }
+          appendLog('build', parsed.line, parsed.level || 'info');
+        });
+
+        es.addEventListener('done', (evt) => {
+          const parsed = JSON.parse((evt as MessageEvent).data) as { status: 'succeeded' | 'failed' };
+          void finish(parsed.status);
+        });
+
+        es.onerror = () => {
+          if (finished) return;
+          appendLog('build', 'Build event stream disconnected before completion.', 'error');
+          errorLines.push('Build event stream disconnected before completion.');
+          void finish('failed');
+        };
+      });
+    } catch (err) {
+      setIsCompiling(false);
+      liveAgentStateRef.current.isCompiling = false;
+      const msg = (err as Error).message || 'Compilation request failed';
+      appendLog('build', msg, 'error');
+      return {
+        status: 'failed',
+        compilerLogTail: msg,
+        errors: [msg],
+      };
+    }
+  }, [appendLog]);
+
+  const flashXiaoForAgent = useCallback(async (): Promise<AiFlashResult> => {
+    const st = liveAgentStateRef.current;
+    if (st.isPresetMode) {
+      return { ok: false, message: 'Read-only preset mode is active. Save As Project first.' };
+    }
+    if (!st.xiaoConnected || !espMonitorRef.current) {
+      return { ok: false, message: 'XIAO ESP32S3 is not connected via WebSerial USB.' };
+    }
+    if (st.latestBuild?.status !== 'succeeded' || !st.latestBuild.appBinKey) {
+      return { ok: false, message: 'No succeeded firmware build available yet. Run compile_firmware first.' };
+    }
+    if (st.latestBuild.sourceIno !== st.inoCode) {
+      return {
+        ok: false,
+        message:
+          'Current .ino sketch changed since the last succeeded compile. Run compile_firmware first so stale firmware is not flashed.',
+      };
+    }
+    if (isFlashingXiaoRef.current || st.isCompiling) {
+      return { ok: false, message: 'A compile or flash operation is already running.' };
+    }
+
+    isFlashingXiaoRef.current = true;
+    setIsFlashingXiao(true);
+    setConsoleTab('build');
+    try {
+      const fetchBin = async (key: string) => {
+        const r = await fetch(`/api/storage/object?key=${encodeURIComponent(key)}`);
+        if (!r.ok) throw new Error(`Failed to fetch ${key}`);
+        return new Uint8Array(await r.arrayBuffer());
+      };
+      const parts: EspBinaryPart[] = [];
+      if (st.latestBuild.bootloaderKey) {
+        parts.push({
+          address: 0x0,
+          data: await fetchBin(st.latestBuild.bootloaderKey),
+          name: 'bootloader.bin',
+        });
+      }
+      if (st.latestBuild.partitionsKey) {
+        parts.push({
+          address: 0x8000,
+          data: await fetchBin(st.latestBuild.partitionsKey),
+          name: 'partitions.bin',
+        });
+      }
+      parts.push({
+        address: 0x10000,
+        data: await fetchBin(st.latestBuild.appBinKey),
+        name: 'sketch.ino.bin',
+      });
+
+      const port = await espMonitorRef.current.releaseForEsptool();
+      await flashXiaoEsp32S3({
+        port,
+        parts,
+        onLog: (m) => appendLog('build', m, 'info'),
+        onProgress: (pct, file) => {
+          if (pct % 25 === 0 || pct === 100) {
+            appendLog('build', `[esptool-js] Flashing ${file}: ${pct}%`, 'info');
+          }
+        },
+      });
+      appendLog('build', 'XIAO ESP32S3 firmware flashed & verified successfully!', 'success');
+      return { ok: true, message: 'XIAO ESP32S3 flashed & verified successfully!' };
+    } catch (err) {
+      const msg = (err as Error).message || 'Flash failed';
+      appendLog('build', `Flash error: ${msg}`, 'error');
+      return { ok: false, message: `Flash error: ${msg}` };
+    } finally {
+      isFlashingXiaoRef.current = false;
+      setIsFlashingXiao(false);
+    }
+  }, [appendLog]);
+
+  const aiToolHandlers = useMemo<AiAgentToolHandlers>(
+    () => ({
+      inspectWorkspace: (sections) => {
+        const st = liveAgentStateRef.current;
+        const wantAll = !sections || sections.length === 0;
+        const set = new Set((sections || []).map((s) => s.toLowerCase()));
+        const include = (key: string) => wantAll || set.has(key);
+        const kg = st.knowledgeGraph as Record<string, unknown>;
+        const SECRET_PARAM_KEYS = new Set(['password', 'apPassword', 'staPassword', 'authHeader']);
+        const redactParams = (params: Record<string, string | number | boolean>) => {
+          const clean: Record<string, string | number | boolean> = {};
+          for (const [k, v] of Object.entries(params || {})) {
+            clean[k] = SECRET_PARAM_KEYS.has(k) && String(v).trim() ? '***redacted***' : v;
+          }
+          return clean;
+        };
+        const out: Record<string, unknown> = {
+          isPresetMode: st.isPresetMode,
+          xiaoConnected: st.xiaoConnected,
+          groveConnected: st.groveConnected,
+          latestBuildStatus: st.latestBuild?.status ?? null,
+          latestBuildMatchesCurrentIno: st.latestBuild ? st.latestBuild.sourceIno === st.inoCode : false,
+        };
+        if (include('graph')) {
+          const nodesById = new Map(st.graph.nodes.map((n) => [n.id, n]));
+          out.nodes = st.graph.nodes.map((n) => ({
+            id: n.id,
+            kind: n.data.kind,
+            title: n.data.title,
+            category: n.data.category,
+            runtimeTarget: getNodeRuntimeTarget(n.data.kind).label,
+            params: redactParams(n.data.params),
+          }));
+          out.edges = st.graph.edges.map((e) => {
+            const src = nodesById.get(e.source);
+            const dst = nodesById.get(e.target);
+            const inferred =
+              src && dst
+                ? inferEdgeContract(src.data.kind, dst.data.kind)
+                : { signalType: 'data', label: 'Signal' };
+            return {
+              id: e.id,
+              source: e.source,
+              target: e.target,
+              signalType: e.signalType ?? inferred.signalType,
+              label: e.label ?? inferred.label,
+              enabled: e.enabled !== false,
+            };
+          });
+        }
+        if (include('validation')) {
+          out.validation = validateExecutionGraph(st.graph);
+        }
+        if (include('hardware')) {
+          out.transport = st.hardwareConfig.transport;
+          out.baudRate = st.hardwareConfig.baudRate;
+          out.activeGroveV2Model = kg.activeGroveV2Model;
+          out.dataset = kg.dataset;
+        }
+        if (include('models')) {
+          out.trainedModels = kg.trainedModels;
+        }
+        if (include('catalog')) {
+          out.availableCatalogKinds = kg.availableCatalogKinds;
+        }
+        if (include('history')) {
+          out.undoCount = st.historyPast.length;
+          out.redoCount = st.historyFuture.length;
+          out.nextUndoLabel = st.historyPast[st.historyPast.length - 1]?.label ?? null;
+          out.nextRedoLabel = st.historyFuture[st.historyFuture.length - 1]?.label ?? null;
+        }
+        if (include('console_build')) {
+          out.recentBuildLogs = st.logs
+            .filter((l) => l.tab === 'build')
+            .slice(-25)
+            .map((l) => `[${l.level}] ${l.message}`);
+        }
+        if (include('console_serial')) {
+          out.recentSerialLogs = st.logs
+            .filter((l) => l.tab === 'serial')
+            .slice(-20)
+            .map((l) => `[${l.level}] ${l.message}`);
+        }
+        if (include('console_system')) {
+          out.recentSystemLogs = st.logs
+            .filter((l) => l.tab === 'system')
+            .slice(-15)
+            .map((l) => `[${l.level}] ${l.message}`);
+        }
+        if (include('ino')) {
+          out.redactedIno = redactSecretsInIno(st.inoCode).slice(0, 7500);
+        }
+        return out;
+      },
+      getNextBlockSuggestions: (nodeId) => {
+        const st = liveAgentStateRef.current;
+        const node = st.graph.nodes.find((n) => n.id === nodeId);
+        if (!node) {
+          return { ok: false, error: `Node "${nodeId}" not found.`, suggestions: [] };
+        }
+        return {
+          ok: true,
+          sourceNode: { id: node.id, kind: node.data.kind, title: node.data.title },
+          suggestions: getSuggestedNextBlocks(st.graph, nodeId),
+        };
+      },
+      dryRunGraphActions: (actions) => {
+        const st = liveAgentStateRef.current;
+        const { nextGraph: _ng, ...summary } = simulateAiGraphActions(st.graph, actions);
+        return summary;
+      },
+      applyGraphActions: (actions, summary) => {
+        const st = liveAgentStateRef.current;
+        if (st.isPresetMode) {
+          appendLog('system', 'Read-only preset cannot be modified. Save As Project first.', 'warn');
+          return {
+            ok: false,
+            applied: 0,
+            skipped: ['Read-only preset mode is active.'],
+            error: 'Read-only preset mode is active. Ask user to click Save As Project first.',
+          };
+        }
+        const result = simulateAiGraphActions(st.graph, actions);
+        if (result.applied > 0) {
+          const syncedConfig = syncTransportFromGraph(result.nextGraph, st.hardwareConfig);
+          const actionLabel = summary?.trim() || 'AI Agent Update';
+          const nextIno = generateArduinoSketch(
+            result.nextGraph,
+            syncedConfig,
+            computeSketchClassNames(
+              result.nextGraph,
+              st.deviceModelInfo,
+              st.datasetClassNames,
+              st.trainingJobs,
+              st.lastKnownDeviceClasses,
+            ),
+          );
+          const nextValidation = validateExecutionGraph(result.nextGraph);
+          const nextPast = [
+            ...st.historyPast.slice(-49),
+            { graph: st.graph, hardwareConfig: st.hardwareConfig, label: actionLabel, inoCode: st.inoCode },
+          ];
+          lastHistoryPushRef.current = null;
+          setHistoryPast(nextPast);
+          setHistoryFuture([]);
+          setGraph(result.nextGraph);
+          setHasUnsavedChanges(true);
+          if (syncedConfig !== st.hardwareConfig) setHardwareConfig(syncedConfig);
+          applyGeneratedIno(nextIno);
+
+          // Update live ref synchronously so chained tool calls in the same turn see fresh state
+          liveAgentStateRef.current.graph = result.nextGraph;
+          liveAgentStateRef.current.hardwareConfig = syncedConfig;
+          liveAgentStateRef.current.inoCode = nextIno;
+          liveAgentStateRef.current.graphValidation = nextValidation;
+          liveAgentStateRef.current.historyPast = nextPast;
+          liveAgentStateRef.current.historyFuture = [];
+
+          return {
+            ok: true,
+            applied: result.applied,
+            skipped: result.skipped,
+          };
+        }
+        return {
+          ok: false,
+          applied: 0,
+          skipped: result.skipped,
+          error: result.skipped.join('; ') || 'No valid graph changes to apply.',
+        };
+      },
+      patchInoCode: (search, replace, reason) => {
+        const st = liveAgentStateRef.current;
+        if (st.isPresetMode) {
+          return { ok: false, message: 'Read-only preset mode is active. Save As Project first.' };
+        }
+        if (!search) {
+          return { ok: false, message: 'Search snippet cannot be empty.' };
+        }
+        if (search === replace) {
+          return { ok: false, message: 'Replacement code is identical to search snippet (no change).' };
+        }
+        if (replace.includes('***redacted***')) {
+          return {
+            ok: false,
+            message: 'Refused to write "***redacted***" placeholder into sketch code.',
+          };
+        }
+        const firstIdx = st.inoCode.indexOf(search);
+        if (firstIdx === -1) {
+          return { ok: false, message: 'Exact search snippet not found in current .ino sketch.' };
+        }
+        const secondIdx = st.inoCode.indexOf(search, firstIdx + 1);
+        if (secondIdx !== -1) {
+          return {
+            ok: false,
+            message: 'Search snippet matched multiple places in .ino sketch; include more surrounding lines.',
+          };
+        }
+        const nextCode =
+          st.inoCode.slice(0, firstIdx) + replace + st.inoCode.slice(firstIdx + search.length);
+        const label = reason?.trim() ? `AI Patch: ${reason.trim()}` : 'AI Patch .ino';
+        const nextPast = [
+          ...st.historyPast.slice(-49),
+          { graph: st.graph, hardwareConfig: st.hardwareConfig, label, inoCode: st.inoCode },
+        ];
+        lastHistoryPushRef.current = null;
+        setHistoryPast(nextPast);
+        setHistoryFuture([]);
+        setInoCode(nextCode);
+        setHasUnsavedChanges(true);
+        liveAgentStateRef.current.inoCode = nextCode;
+        liveAgentStateRef.current.historyPast = nextPast;
+        liveAgentStateRef.current.historyFuture = [];
+        appendLog('system', `[AI Agent] Patched .ino code${reason ? `: ${reason}` : ''}`, 'info');
+        return {
+          ok: true,
+          message: `Patched .ino sketch${reason ? ` (${reason})` : ''} (Undo/Redo supported). Note: future graph edits will regenerate from nodes.`,
+        };
+      },
+      compileFirmwareAndWait: compileFirmwareForAgent,
+      flashXiaoAndWait: flashXiaoForAgent,
+      undoLastChange: () => {
+        const st = liveAgentStateRef.current;
+        if (st.isPresetMode) {
+          return { ok: false, message: 'Read-only preset mode is active.' };
+        }
+        if (st.historyPast.length === 0) {
+          return { ok: false, message: 'Undo history is empty.' };
+        }
+        const prevSnap = st.historyPast[st.historyPast.length - 1];
+        const nextPast = st.historyPast.slice(0, -1);
+        const nextFuture = [
+          ...st.historyFuture.slice(-49),
+          { graph: st.graph, hardwareConfig: st.hardwareConfig, label: prevSnap.label, inoCode: st.inoCode },
+        ];
+        const nextIno =
+          prevSnap.inoCode !== undefined
+            ? prevSnap.inoCode
+            : generateArduinoSketch(
+                prevSnap.graph,
+                prevSnap.hardwareConfig,
+                computeSketchClassNames(
+                  prevSnap.graph,
+                  st.deviceModelInfo,
+                  st.datasetClassNames,
+                  st.trainingJobs,
+                  st.lastKnownDeviceClasses,
+                ),
+              );
+        lastHistoryPushRef.current = null;
+        setHistoryPast(nextPast);
+        setHistoryFuture(nextFuture);
+        setGraph(prevSnap.graph);
+        setHardwareConfig(prevSnap.hardwareConfig);
+        setHasUnsavedChanges(true);
+        applyGeneratedIno(nextIno);
+        appendLog('system', `Undo: ${prevSnap.label}`, 'info');
+
+        liveAgentStateRef.current.graph = prevSnap.graph;
+        liveAgentStateRef.current.hardwareConfig = prevSnap.hardwareConfig;
+        liveAgentStateRef.current.inoCode = nextIno;
+        liveAgentStateRef.current.graphValidation = validateExecutionGraph(prevSnap.graph);
+        liveAgentStateRef.current.historyPast = nextPast;
+        liveAgentStateRef.current.historyFuture = nextFuture;
+        return { ok: true, message: `Undid: ${prevSnap.label}` };
+      },
+      redoLastChange: () => {
+        const st = liveAgentStateRef.current;
+        if (st.isPresetMode) {
+          return { ok: false, message: 'Read-only preset mode is active.' };
+        }
+        if (st.historyFuture.length === 0) {
+          return { ok: false, message: 'Redo history is empty.' };
+        }
+        const nextSnap = st.historyFuture[st.historyFuture.length - 1];
+        const nextFuture = st.historyFuture.slice(0, -1);
+        const nextPast = [
+          ...st.historyPast.slice(-49),
+          { graph: st.graph, hardwareConfig: st.hardwareConfig, label: nextSnap.label, inoCode: st.inoCode },
+        ];
+        const nextIno =
+          nextSnap.inoCode !== undefined
+            ? nextSnap.inoCode
+            : generateArduinoSketch(
+                nextSnap.graph,
+                nextSnap.hardwareConfig,
+                computeSketchClassNames(
+                  nextSnap.graph,
+                  st.deviceModelInfo,
+                  st.datasetClassNames,
+                  st.trainingJobs,
+                  st.lastKnownDeviceClasses,
+                ),
+              );
+        lastHistoryPushRef.current = null;
+        setHistoryFuture(nextFuture);
+        setHistoryPast(nextPast);
+        setGraph(nextSnap.graph);
+        setHardwareConfig(nextSnap.hardwareConfig);
+        setHasUnsavedChanges(true);
+        applyGeneratedIno(nextIno);
+        appendLog('system', `Redo: ${nextSnap.label}`, 'info');
+
+        liveAgentStateRef.current.graph = nextSnap.graph;
+        liveAgentStateRef.current.hardwareConfig = nextSnap.hardwareConfig;
+        liveAgentStateRef.current.inoCode = nextIno;
+        liveAgentStateRef.current.graphValidation = validateExecutionGraph(nextSnap.graph);
+        liveAgentStateRef.current.historyPast = nextPast;
+        liveAgentStateRef.current.historyFuture = nextFuture;
+        return { ok: true, message: `Redid: ${nextSnap.label}` };
+      },
+    }),
+    [
+      simulateAiGraphActions,
+      syncTransportFromGraph,
+      applyGeneratedIno,
+      appendLog,
+      compileFirmwareForAgent,
+      flashXiaoForAgent,
+    ],
+  );
+
   const livePreviewFrameUrl = latestPayload?.data?.image
     ? latestPayload.data.image.startsWith('data:')
       ? latestPayload.data.image
@@ -3051,11 +3653,14 @@ export default function App() {
           <button
             type="button"
             onClick={() => setAiDrawerOpen(true)}
-            title="AI Assistant"
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
+            title={aiAgentRunning ? 'AI Agent is running...' : 'AI Assistant'}
+            className="relative flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/25 bg-white/15 hover:bg-white/25 text-[12px] text-white whitespace-nowrap"
           >
             <Sparkles className="w-3.5 h-3.5 text-[#FFE599]" />
             <span>AI</span>
+            {aiAgentRunning && !aiDrawerOpen && (
+              <span className="w-1.5 h-1.5 rounded-full bg-[#FFE599] animate-pulse" />
+            )}
           </button>
 
           {/* Split Deploy button: main Deploy & Flash + dropdown (Compile / Flash) */}
@@ -3427,21 +4032,28 @@ export default function App() {
         </aside>
       </div>
 
-      {/* AI Assistant Drawer */}
+      {/* AI Engineering Agent Drawer */}
       <AiAssistantDrawer
         open={aiDrawerOpen}
-        currentIno={inoCode}
         hardwareSummary={`Board: ${hardwareConfig.boardTarget}, Vision: ${hardwareConfig.visionModule}, Transport: ${hardwareConfig.transport.toUpperCase()} (${hardwareConfig.baudRate} bps)`}
-        knowledgeGraph={knowledgeGraph}
+        isPresetMode={isPresetMode}
+        xiaoConnected={xiaoConnected}
+        groveConnected={groveConnected}
+        latestBuildStatus={latestBuild?.status ?? null}
         graphStats={{
           nodes: graph.nodes.length,
           activeEdges: graph.edges.filter((e) => e.enabled !== false).length,
           problems: graphValidation.problems.length,
         }}
         canUndo={!isPresetMode && historyPast.length > 0}
+        canRedo={!isPresetMode && historyFuture.length > 0}
+        undoLabel={historyPast[historyPast.length - 1]?.label}
+        redoLabel={historyFuture[historyFuture.length - 1]?.label}
         onUndo={handleUndo}
-        onPreviewGraphActions={handlePreviewAiGraphActions}
-        onApplyGraphActions={handleApplyAiGraphActions}
+        onRedo={handleRedo}
+        onRequestSaveAs={() => openSaveAsModal(null)}
+        onRunningChange={setAiAgentRunning}
+        toolHandlers={aiToolHandlers}
         onLog={(msg, level) => appendLog('system', msg, level)}
         onClose={() => setAiDrawerOpen(false)}
       />

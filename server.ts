@@ -66,7 +66,13 @@ import {
   getObject,
   deleteObject,
 } from './server/storage.ts';
-import { askVisionStudioAssistant, isGeminiConfigured } from './server/gemini.ts';
+import {
+  AGENT_TOOL_NAMES,
+  askVisionStudioAssistant,
+  isGeminiConfigured,
+  runVisionAgentStep,
+  type AgentToolResultInput,
+} from './server/gemini.ts';
 import { createLogger, flushLogsSync, getLogDirectory } from './server/logger.ts';
 import type {
   EnvironmentCapabilities,
@@ -2437,6 +2443,125 @@ async function startServer(): Promise<void> {
           ? 503
           : 500;
       log.error('AI assist route failed', {
+        requestId,
+        status,
+        durationMs: Date.now() - startMs,
+        error: err,
+      });
+      res.status(status).json({ error: msg, requestId });
+    }
+  });
+
+  // Multi-step AI Agent loop endpoint (Interactions API function calling)
+  app.post('/api/ai/agent/step', async (req, res) => {
+    const requestId = getRequestId(res);
+    const startMs = Date.now();
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        prompt?: unknown;
+        previousInteractionId?: unknown;
+        toolResults?: unknown;
+        initialContext?: unknown;
+      };
+      const previousInteractionId =
+        typeof body.previousInteractionId === 'string' && body.previousInteractionId.trim()
+          ? body.previousInteractionId.trim()
+          : undefined;
+      if (previousInteractionId && previousInteractionId.length > 256) {
+        res.status(400).json({ error: 'Invalid previousInteractionId.', requestId });
+        return;
+      }
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+
+      const safeToolResults: AgentToolResultInput[] | undefined = Array.isArray(body.toolResults)
+        ? body.toolResults
+            .filter(
+              (tr): tr is { call_id: string; name: string; result: string; is_error?: boolean } =>
+                Boolean(tr) &&
+                typeof tr === 'object' &&
+                typeof (tr as { call_id?: unknown }).call_id === 'string' &&
+                String((tr as { call_id?: unknown }).call_id).length <= 256 &&
+                typeof (tr as { name?: unknown }).name === 'string' &&
+                AGENT_TOOL_NAMES.has(String((tr as { name?: unknown }).name)) &&
+                typeof (tr as { result?: unknown }).result === 'string',
+            )
+            .slice(0, 12)
+            .map((tr) => ({
+              call_id: tr.call_id,
+              name: tr.name,
+              result: tr.result.slice(0, 24000),
+              ...(tr.is_error ? { is_error: true } : {}),
+            }))
+        : undefined;
+
+      if (!previousInteractionId && !prompt) {
+        res.status(400).json({ error: 'Prompt is required to start an agent run.', requestId });
+        return;
+      }
+      if (prompt.length > MAX_AI_PROMPT_CHARS) {
+        res.status(413).json({
+          error: `Prompt exceeds maximum length (${MAX_AI_PROMPT_CHARS} characters).`,
+          requestId,
+        });
+        return;
+      }
+      if (previousInteractionId && (!safeToolResults || safeToolResults.length === 0)) {
+        res.status(400).json({ error: 'toolResults are required when continuing an agent interaction.', requestId });
+        return;
+      }
+
+      const rawCtx =
+        body.initialContext && typeof body.initialContext === 'object' && !Array.isArray(body.initialContext)
+          ? (body.initialContext as Record<string, unknown>)
+          : undefined;
+      const initialContext = rawCtx
+        ? {
+            hardwareSummary: typeof rawCtx.hardwareSummary === 'string' ? rawCtx.hardwareSummary.slice(0, 600) : undefined,
+            isPresetMode: Boolean(rawCtx.isPresetMode),
+            xiaoConnected: Boolean(rawCtx.xiaoConnected),
+            groveConnected: Boolean(rawCtx.groveConnected),
+            latestBuildStatus:
+              typeof rawCtx.latestBuildStatus === 'string' ? rawCtx.latestBuildStatus.slice(0, 40) : null,
+            graphStats:
+              rawCtx.graphStats && typeof rawCtx.graphStats === 'object'
+                ? {
+                    nodes: Number((rawCtx.graphStats as { nodes?: unknown }).nodes) || 0,
+                    activeEdges: Number((rawCtx.graphStats as { activeEdges?: unknown }).activeEdges) || 0,
+                    problems: Number((rawCtx.graphStats as { problems?: unknown }).problems) || 0,
+                  }
+                : undefined,
+            history: Array.isArray(rawCtx.history)
+              ? rawCtx.history
+                  .filter(
+                    (h): h is { role: 'user' | 'assistant'; text: string } =>
+                      Boolean(h) &&
+                      typeof h === 'object' &&
+                      ((h as { role?: unknown }).role === 'user' ||
+                        (h as { role?: unknown }).role === 'assistant') &&
+                      typeof (h as { text?: unknown }).text === 'string',
+                  )
+                  .slice(-6)
+                  .map((h) => ({ role: h.role, text: h.text.slice(0, 600) }))
+              : undefined,
+          }
+        : undefined;
+
+      const result = await runVisionAgentStep({
+        prompt: prompt || undefined,
+        previousInteractionId,
+        toolResults: safeToolResults,
+        initialContext,
+        requestId,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = (err as Error).message || 'AI Agent step failed.';
+      const status = msg.includes('timed out')
+        ? 504
+        : msg.includes('GEMINI_API_KEY')
+          ? 503
+          : 500;
+      log.error('AI agent route failed', {
         requestId,
         status,
         durationMs: Date.now() - startMs,

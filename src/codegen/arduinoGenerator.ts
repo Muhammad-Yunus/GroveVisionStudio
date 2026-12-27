@@ -1029,7 +1029,11 @@ export function redactSecretsInIno(code: string): string {
       (_m, p1, val, p3) => (val ? `${p1}***redacted***${p3}` : `${p1}${p3}`),
     )
     .replace(
-      /(const\s+char\*\s+(?:AP_PASS|STA_PASS|WIFI_PASS|AUTH_HEADER|WEBHOOK_AUTH)\s*=\s*")([^"]*)(")/g,
+      /(const\s+char\*\s+(?:AP_PASS|STA_PASS|WIFI_PASS|AUTH_HEADER|WEBHOOK_AUTH|WEBHOOK_AUTH_HEADER)\s*=\s*")([^"]*)(")/g,
+      (_m, p1, val, p3) => (val ? `${p1}***redacted***${p3}` : `${p1}${p3}`),
+    )
+    .replace(
+      /(WiFi\.(?:softAP|begin)\(\s*"[^"]*"\s*,\s*")((?:\\.|[^"\\])*)(")/g,
       (_m, p1, val, p3) => (val ? `${p1}***redacted***${p3}` : `${p1}${p3}`),
     )
     .replace(/(Authorization["']?\s*,\s*["'])([^"']+)(["'])/gi, '$1***redacted***$3')
@@ -1196,6 +1200,269 @@ export function canConnectNodes(
   }
 
   return { ok: true };
+}
+
+export interface SuggestedNextBlock {
+  kind: StudioNodeKind;
+  title: string;
+  category: StudioNodeCategory;
+  description: string;
+  signalType: EdgeSignalType;
+  signalLabel: string;
+  runtimeLabel: string;
+  reason: string;
+  recommended: boolean;
+  alreadyInGraph: boolean;
+  dataCompatWarning?: string;
+}
+
+const BOX_ONLY_KINDS = new Set<StudioNodeKind>([
+  'object_tracker_sort',
+  'object_counter_line',
+  'roi_zone_filter',
+  'pwm_servo_tracker',
+]);
+
+const SINGLETON_KINDS = new Set<StudioNodeKind>([
+  'camera_ov5647',
+  'sscma_uart_client',
+  'sscma_i2c_client',
+  'wifi_ap_station',
+  'mdns_responder',
+  'async_webserver',
+  'web_canvas_drawer',
+  'serial_telemetry_bridge',
+]);
+
+const NEXT_BLOCK_PREFERENCES: Partial<
+  Record<StudioNodeKind, Array<{ kind: StudioNodeKind; reason: string; score: number }>>
+> = {
+  camera_ov5647: [
+    { kind: 'yolo_swift_detector', reason: 'Detect bounding boxes & classes (AI.boxes)', score: 100 },
+    { kind: 'fomo_detector', reason: 'Fast tiny-object centroids (AI.boxes)', score: 90 },
+    { kind: 'pose_estimation', reason: 'Track skeleton keypoints & landmarks', score: 80 },
+    { kind: 'image_classification', reason: 'Whole-frame class scores (AI.classes)', score: 70 },
+  ],
+  yolo_swift_detector: [
+    { kind: 'sscma_uart_client', reason: 'High-speed 921600 bps UART link (recommended)', score: 100 },
+    { kind: 'sscma_i2c_client', reason: 'Shared I2C bus (lower FPS, saves UART pins)', score: 70 },
+  ],
+  fomo_detector: [
+    { kind: 'sscma_uart_client', reason: 'High-speed 921600 bps UART link (recommended)', score: 100 },
+    { kind: 'sscma_i2c_client', reason: 'Shared I2C bus (lower FPS, saves UART pins)', score: 70 },
+  ],
+  pose_estimation: [
+    { kind: 'sscma_uart_client', reason: 'High-speed 921600 bps UART for keypoint JSON', score: 100 },
+    { kind: 'sscma_i2c_client', reason: 'I2C transport fallback', score: 65 },
+  ],
+  image_classification: [
+    { kind: 'sscma_uart_client', reason: 'High-speed 921600 bps UART for class scores', score: 100 },
+    { kind: 'sscma_i2c_client', reason: 'Compact I2C transport for class scores', score: 80 },
+  ],
+  sscma_uart_client: [
+    { kind: 'detection_filter', reason: 'Filter classes & confidence before downstream logic', score: 98 },
+    { kind: 'object_tracker_sort', reason: 'Assign persistent IDs across frames (AI.boxes)', score: 94 },
+    { kind: 'roi_zone_filter', reason: 'Detect intrusions inside a normalized ROI zone', score: 90 },
+    { kind: 'async_webserver', reason: 'Expose WiFi AP/STA live stream & detection API', score: 86 },
+    { kind: 'temporal_debounce', reason: 'Eliminate flicker using N-frame hysteresis', score: 80 },
+    { kind: 'serial_telemetry_bridge', reason: 'Stream JSON telemetry over USB serial', score: 72 },
+    { kind: 'buzzer_led_alert', reason: 'Trigger local buzzer/LED on detection', score: 66 },
+    { kind: 'sd_card_logger', reason: 'Record detections to microSD CSV', score: 60 },
+    { kind: 'http_webhook_post', reason: 'POST detection events to remote API', score: 56 },
+  ],
+  sscma_i2c_client: [
+    { kind: 'detection_filter', reason: 'Filter classes & confidence before downstream logic', score: 98 },
+    { kind: 'object_tracker_sort', reason: 'Assign persistent IDs across frames (AI.boxes)', score: 94 },
+    { kind: 'roi_zone_filter', reason: 'Detect intrusions inside a normalized ROI zone', score: 90 },
+    { kind: 'async_webserver', reason: 'Expose WiFi AP/STA live stream & detection API', score: 86 },
+    { kind: 'temporal_debounce', reason: 'Eliminate flicker using N-frame hysteresis', score: 80 },
+    { kind: 'serial_telemetry_bridge', reason: 'Stream JSON telemetry over USB serial', score: 72 },
+    { kind: 'buzzer_led_alert', reason: 'Trigger local buzzer/LED on detection', score: 66 },
+  ],
+  detection_filter: [
+    { kind: 'object_tracker_sort', reason: 'Track filtered boxes with persistent IDs', score: 98 },
+    { kind: 'roi_zone_filter', reason: 'Check if filtered boxes enter a zone', score: 92 },
+    { kind: 'temporal_debounce', reason: 'Hold trigger stable across N frames', score: 88 },
+    { kind: 'buzzer_led_alert', reason: 'Beep/blink immediately on matched class', score: 80 },
+    { kind: 'gpio_trigger', reason: 'Switch relay/output pin on match', score: 76 },
+    { kind: 'async_webserver', reason: 'Serve filtered detections via Web UI', score: 74 },
+    { kind: 'http_webhook_post', reason: 'Send filtered alert via HTTP POST', score: 70 },
+    { kind: 'sd_card_logger', reason: 'Log filtered hits to microSD CSV', score: 66 },
+    { kind: 'serial_telemetry_bridge', reason: 'Print filtered JSON to USB serial', score: 62 },
+  ],
+  roi_zone_filter: [
+    { kind: 'temporal_debounce', reason: 'Prevent false intrusion alarms with hysteresis', score: 98 },
+    { kind: 'buzzer_led_alert', reason: 'Sound alarm / blink LED on zone intrusion', score: 92 },
+    { kind: 'gpio_trigger', reason: 'Fire relay/siren pin when zone is occupied', score: 88 },
+    { kind: 'http_webhook_post', reason: 'POST intrusion webhook to cloud/server', score: 84 },
+    { kind: 'sd_card_logger', reason: 'Audit zone intrusion timestamps to microSD', score: 78 },
+    { kind: 'async_webserver', reason: 'Overlay ROI status in Web Preview UI', score: 74 },
+    { kind: 'serial_telemetry_bridge', reason: 'Emit ROI events over USB serial', score: 66 },
+  ],
+  object_tracker_sort: [
+    { kind: 'object_counter_line', reason: 'Count IN/OUT crossings using track IDs', score: 100 },
+    { kind: 'pwm_servo_tracker', reason: 'Pan servo toward the active tracked target', score: 92 },
+    { kind: 'async_webserver', reason: 'Stream track IDs & trails to Web Preview', score: 86 },
+    { kind: 'sd_card_logger', reason: 'Log tracked IDs & dwell info to microSD', score: 78 },
+    { kind: 'serial_telemetry_bridge', reason: 'Output track JSON over USB serial', score: 72 },
+    { kind: 'http_webhook_post', reason: 'Send tracking updates to remote endpoint', score: 66 },
+  ],
+  object_counter_line: [
+    { kind: 'async_webserver', reason: 'Show live IN/OUT counts on Web Preview', score: 96 },
+    { kind: 'sd_card_logger', reason: 'Persist tripwire crossing counts to microSD CSV', score: 92 },
+    { kind: 'serial_telemetry_bridge', reason: 'Stream crossing counts as JSON over USB', score: 86 },
+    { kind: 'http_webhook_post', reason: 'Report crossing counts via HTTP POST', score: 82 },
+    { kind: 'buzzer_led_alert', reason: 'Chime/flash when an object crosses the line', score: 74 },
+    { kind: 'gpio_trigger', reason: 'Pulse external counter/relay on crossing', score: 70 },
+  ],
+  temporal_debounce: [
+    { kind: 'buzzer_led_alert', reason: 'Trigger reliable debounced LED/buzzer alert', score: 98 },
+    { kind: 'gpio_trigger', reason: 'Actuate relay/valve safely without chatter', score: 94 },
+    { kind: 'http_webhook_post', reason: 'Send debounced alert webhook once per event', score: 90 },
+    { kind: 'sd_card_logger', reason: 'Log confirmed events to microSD CSV', score: 82 },
+    { kind: 'serial_telemetry_bridge', reason: 'Emit confirmed trigger state over USB', score: 74 },
+    { kind: 'async_webserver', reason: 'Publish debounced alert state to Web UI', score: 70 },
+  ],
+  wifi_ap_station: [
+    { kind: 'async_webserver', reason: 'Bind HTTP server to this WiFi AP/STA config', score: 100 },
+    { kind: 'mdns_responder', reason: 'Advertise .local hostname on the LAN', score: 90 },
+    { kind: 'http_webhook_post', reason: 'Provide WiFi STA/AP link for outbound POST', score: 82 },
+  ],
+  async_webserver: [
+    { kind: 'web_canvas_drawer', reason: 'Draw boxes, labels, trails & ROI on Web UI', score: 100 },
+    { kind: 'mdns_responder', reason: 'Reach dashboard at http://<host>.local', score: 90 },
+  ],
+};
+
+function findUpstreamAiKind(graph: SerializedGraph, startNodeId: string): StudioNodeKind | null {
+  const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const incoming = new Map<string, string[]>();
+  for (const e of graph.edges) {
+    if (e.enabled === false) continue;
+    if (!incoming.has(e.target)) incoming.set(e.target, []);
+    incoming.get(e.target)!.push(e.source);
+  }
+  const visited = new Set<string>();
+  const queue = [startNodeId];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    const node = nodesById.get(cur);
+    if (node && node.data.category === 'ai-ml') {
+      return node.data.kind;
+    }
+    for (const prev of incoming.get(cur) || []) {
+      queue.push(prev);
+    }
+  }
+  return null;
+}
+
+export function getSuggestedNextBlocks(
+  graph: SerializedGraph,
+  sourceId: string,
+  sourceHandle?: string | null,
+): SuggestedNextBlock[] {
+  const sourceNode = graph.nodes.find((n) => n.id === sourceId);
+  if (!sourceNode || !nodeAllowsOutgoing(sourceNode.data.kind)) {
+    return [];
+  }
+
+  const upstreamAiKind = findUpstreamAiKind(graph, sourceId);
+  const isClassifierPipeline = upstreamAiKind === 'image_classification';
+  const isPosePipeline = upstreamAiKind === 'pose_estimation';
+  const hasAnyTransport = graph.nodes.some((n) => n.data.category === 'transport');
+
+  const prefMap = new Map<StudioNodeKind, { reason: string; score: number }>();
+  for (const pref of NEXT_BLOCK_PREFERENCES[sourceNode.data.kind] || []) {
+    prefMap.set(pref.kind, { reason: pref.reason, score: pref.score });
+  }
+
+  const results: Array<SuggestedNextBlock & { _rank: number }> = [];
+
+  for (const item of NODE_CATALOG) {
+    const syntheticId = `__suggest_target_${item.kind}`;
+    const syntheticNode = {
+      id: syntheticId,
+      type: 'studioNode',
+      position: { x: 0, y: 0 },
+      data: {
+        kind: item.kind,
+        title: item.title,
+        category: item.category,
+        params: { ...item.defaultParams },
+      },
+    };
+    const syntheticGraph: SerializedGraph = {
+      nodes: [...graph.nodes, syntheticNode],
+      edges: graph.edges,
+    };
+
+    const check = canConnectNodes(syntheticGraph, sourceId, syntheticId, sourceHandle, null);
+    if (!check.ok) continue;
+
+    const contract = inferEdgeContract(sourceNode.data.kind, item.kind);
+    const runtime = getNodeRuntimeTarget(item.kind);
+    const pref = prefMap.get(item.kind);
+    const alreadyInGraph = graph.nodes.some((n) => n.data.kind === item.kind);
+
+    let dataCompatWarning: string | undefined;
+    let rank = pref?.score ?? (item.category === 'vision-logic' ? 45 : 35);
+    let reason = pref?.reason ?? item.description;
+
+    // Data-contract awareness: image_classification emits AI.classes(), not AI.boxes()
+    if (isClassifierPipeline && BOX_ONLY_KINDS.has(item.kind)) {
+      dataCompatWarning = 'Requires AI.boxes() — incompatible with Image Classification (AI.classes()).';
+      rank -= 80;
+    } else if (isClassifierPipeline && item.kind === 'temporal_debounce') {
+      reason = 'Smooth top-1 class predictions across N frames';
+      rank += 12;
+    } else if (isClassifierPipeline && item.kind === 'detection_filter') {
+      reason = 'Filter target class & minimum confidence score';
+      rank += 10;
+    }
+
+    if (isPosePipeline && item.kind === 'object_tracker_sort') {
+      dataCompatWarning = 'Tracks bounding box of pose detections (keypoints stay attached).';
+    }
+
+    if (SINGLETON_KINDS.has(item.kind) && alreadyInGraph) {
+      rank -= 40;
+    }
+    if (item.category === 'transport' && hasAnyTransport) {
+      rank -= 35;
+    }
+    if (alreadyInGraph && !SINGLETON_KINDS.has(item.kind)) {
+      rank -= 8;
+    }
+
+    // Also skip suggesting the exact same kind as source unless it's useful (e.g. rarely chaining two identical filters)
+    if (item.kind === sourceNode.data.kind) {
+      rank -= 55;
+    }
+
+    const recommended = !dataCompatWarning && rank >= 70 && !(SINGLETON_KINDS.has(item.kind) && alreadyInGraph);
+
+    results.push({
+      kind: item.kind,
+      title: item.title,
+      category: item.category,
+      description: item.description,
+      signalType: contract.signalType,
+      signalLabel: contract.label,
+      runtimeLabel: runtime.label,
+      reason,
+      recommended,
+      alreadyInGraph,
+      ...(dataCompatWarning ? { dataCompatWarning } : {}),
+      _rank: rank,
+    });
+  }
+
+  return results
+    .sort((a, b) => b._rank - a._rank)
+    .map(({ _rank: _r, ...clean }) => clean);
 }
 
 export function validateExecutionGraph(graph: SerializedGraph): {

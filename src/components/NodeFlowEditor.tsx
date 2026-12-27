@@ -15,6 +15,8 @@ import {
   type Edge,
   type Node,
   type NodeProps,
+  type OnConnectEnd,
+  type OnConnectStart,
   type OnEdgesChange,
   type OnNodesChange,
 } from '@xyflow/react';
@@ -51,16 +53,20 @@ import {
   Undo2,
   Redo2,
   Lock,
+  Sparkles,
+  X,
 } from 'lucide-react';
 import {
   NODE_CATALOG,
   canConnectNodes,
   createNodeDataFromKind,
   getNodeRuntimeTarget,
+  getSuggestedNextBlocks,
   inferEdgeContract,
   nodeAcceptsIncoming,
   nodeAllowsOutgoing,
   validateExecutionGraph,
+  type SuggestedNextBlock,
 } from '../codegen/arduinoGenerator';
 import type {
   EdgeSignalType,
@@ -318,6 +324,21 @@ const AutoFitHandler: React.FC<{
   return null;
 };
 
+const WireDropBridge: React.FC<{
+  converterRef: React.MutableRefObject<
+    ((pos: { x: number; y: number }) => { x: number; y: number }) | null
+  >;
+}> = ({ converterRef }) => {
+  const { screenToFlowPosition } = useReactFlow();
+  useEffect(() => {
+    converterRef.current = screenToFlowPosition;
+    return () => {
+      converterRef.current = null;
+    };
+  }, [screenToFlowPosition, converterRef]);
+  return null;
+};
+
 interface NodeFlowEditorProps {
   graph: SerializedGraph;
   selectedNodeId: string | null;
@@ -370,6 +391,24 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
   const [connectError, setConnectError] = useState<string | null>(null);
   const canvasContainerRef = React.useRef<HTMLDivElement | null>(null);
+  const screenToFlowRef = React.useRef<
+    ((pos: { x: number; y: number }) => { x: number; y: number }) | null
+  >(null);
+  const connectStartRef = React.useRef<{
+    nodeId: string;
+    handleId: string | null;
+    handleType: 'source' | 'target';
+  } | null>(null);
+  const didConnectRef = React.useRef(false);
+  const [wireMenu, setWireMenu] = useState<{
+    sourceId: string;
+    sourceHandle: string | null;
+    screenX: number;
+    screenY: number;
+    flowPos: { x: number; y: number };
+  } | null>(null);
+  const [wireMenuSearch, setWireMenuSearch] = useState('');
+  const [wireMenuIndex, setWireMenuIndex] = useState(0);
   const [measuredById, setMeasuredById] = useState<
     Record<string, { width?: number; height?: number }>
   >({});
@@ -379,6 +418,23 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
     const t = window.setTimeout(() => setConnectError(null), 3500);
     return () => window.clearTimeout(t);
   }, [connectError]);
+
+  useEffect(() => {
+    if (readOnly && wireMenu) {
+      setWireMenu(null);
+    }
+  }, [readOnly, wireMenu]);
+
+  useEffect(() => {
+    if (!wireMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setWireMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [wireMenu]);
 
   const validation = useMemo(() => validateExecutionGraph(graph), [graph]);
   const nodesById = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph.nodes]);
@@ -579,6 +635,7 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
   };
 
   const handleConnect = (conn: Connection) => {
+    didConnectRef.current = true;
     if (readOnly) {
       onRequestSaveAs?.();
       return;
@@ -620,11 +677,162 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
     });
     const added = updated.find((e) => !metaById.has(e.id));
     onChangeGraph({ ...graph, edges: updated }, `Connect ${contract.label}`);
+    setWireMenu(null);
     if (added) {
       onSelectNode(null);
       onSelectEdge(added.id);
     }
   };
+
+  const handleConnectStart: OnConnectStart = (_event, params) => {
+    didConnectRef.current = false;
+    setWireMenu(null);
+    if (readOnly || params.handleType !== 'source' || !params.nodeId) {
+      connectStartRef.current = null;
+      return;
+    }
+    connectStartRef.current = {
+      nodeId: params.nodeId,
+      handleId: params.handleId ?? null,
+      handleType: params.handleType,
+    };
+  };
+
+  const handleConnectEnd: OnConnectEnd = (event, connectionState) => {
+    const start = connectStartRef.current;
+    connectStartRef.current = null;
+    if (readOnly || !start || start.handleType !== 'source') return;
+    if (didConnectRef.current || connectionState.isValid) return;
+
+    const targetEl = event.target as HTMLElement | null;
+    // Ignore drops directly onto another node handle (invalid handle attempts already show errors)
+    if (targetEl?.closest('.react-flow__handle')) return;
+
+    const point =
+      'changedTouches' in event && event.changedTouches.length > 0
+        ? { x: event.changedTouches[0].clientX, y: event.changedTouches[0].clientY }
+        : { x: (event as MouseEvent).clientX, y: (event as MouseEvent).clientY };
+
+    const containerRect = canvasContainerRef.current?.getBoundingClientRect();
+    if (!containerRect) return;
+    if (
+      point.x < containerRect.left ||
+      point.x > containerRect.right ||
+      point.y < containerRect.top ||
+      point.y > containerRect.bottom
+    ) {
+      return;
+    }
+
+    const suggestions = getSuggestedNextBlocks(graph, start.nodeId, start.handleId);
+    if (suggestions.length === 0) {
+      setConnectError('No valid downstream blocks can connect from this output.');
+      return;
+    }
+
+    const rawFlow = screenToFlowRef.current?.(point) ?? { x: 420, y: 180 };
+    const menuWidth = Math.min(286, Math.max(220, containerRect.width - 24));
+    const menuHeight = Math.min(330, Math.max(180, containerRect.height - 64));
+    const relX = point.x - containerRect.left;
+    const relY = point.y - containerRect.top;
+    const clampedX = Math.max(12, Math.min(relX, containerRect.width - menuWidth - 12));
+    const clampedY = Math.max(48, Math.min(relY, containerRect.height - menuHeight - 12));
+
+    setWireMenuSearch('');
+    setWireMenuIndex(0);
+    setWireMenu({
+      sourceId: start.nodeId,
+      sourceHandle: start.handleId,
+      screenX: clampedX,
+      screenY: clampedY,
+      flowPos: { x: Math.round(rawFlow.x), y: Math.round(rawFlow.y - 36) },
+    });
+  };
+
+  const handleSpawnSuggestedNode = (suggestion: SuggestedNextBlock) => {
+    if (!wireMenu) return;
+    if (readOnly) {
+      setWireMenu(null);
+      onRequestSaveAs?.();
+      return;
+    }
+    const sourceNode = nodesById.get(wireMenu.sourceId);
+    if (!sourceNode) {
+      setWireMenu(null);
+      return;
+    }
+
+    const newNodeId = `node_${suggestion.kind}_${Date.now().toString(36).slice(-4)}`;
+    const newNodeData = createNodeDataFromKind(suggestion.kind);
+    const newNode = {
+      id: newNodeId,
+      type: 'studioNode',
+      position: wireMenu.flowPos,
+      data: newNodeData,
+    };
+
+    const candidateGraph: SerializedGraph = {
+      ...graph,
+      nodes: [...graph.nodes, newNode],
+    };
+    const check = canConnectNodes(
+      candidateGraph,
+      wireMenu.sourceId,
+      newNodeId,
+      wireMenu.sourceHandle,
+      null,
+    );
+    if (!check.ok) {
+      setConnectError(check.reason || 'Connection is no longer valid.');
+      setWireMenu(null);
+      return;
+    }
+
+    const contract = inferEdgeContract(sourceNode.data.kind, suggestion.kind);
+    let edgeId = `e_${wireMenu.sourceId}_${newNodeId}`;
+    let suffix = 1;
+    while (graph.edges.some((e) => e.id === edgeId)) {
+      edgeId = `e_${wireMenu.sourceId}_${newNodeId}_${suffix++}`;
+    }
+    const newEdge = {
+      id: edgeId,
+      source: wireMenu.sourceId,
+      target: newNodeId,
+      sourceHandle: wireMenu.sourceHandle,
+      targetHandle: null,
+      signalType: contract.signalType,
+      label: contract.label,
+      enabled: true,
+    };
+
+    onChangeGraph(
+      {
+        ...graph,
+        nodes: [...graph.nodes, newNode],
+        edges: [...graph.edges, newEdge],
+      },
+      `Add & Connect ${suggestion.title}`,
+    );
+    setWireMenu(null);
+    onSelectEdge(null);
+    onSelectNode(newNodeId);
+  };
+
+  const wireSuggestions = useMemo(() => {
+    if (!wireMenu) return [];
+    const all = getSuggestedNextBlocks(graph, wireMenu.sourceId, wireMenu.sourceHandle);
+    const q = wireMenuSearch.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        s.reason.toLowerCase().includes(q) ||
+        s.signalLabel.toLowerCase().includes(q) ||
+        s.kind.toLowerCase().includes(q),
+    );
+  }, [wireMenu, graph, wireMenuSearch]);
+
+  const wireSourceNode = wireMenu ? nodesById.get(wireMenu.sourceId) ?? null : null;
 
   const handleAddNode = (kind: StudioNodeKind) => {
     if (readOnly) {
@@ -881,6 +1089,8 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
             onNodesChange={handleNodesChange}
             onEdgesChange={handleEdgesChange}
             onConnect={handleConnect}
+            onConnectStart={handleConnectStart}
+            onConnectEnd={handleConnectEnd}
             isValidConnection={(conn) =>
               !readOnly &&
               canConnectNodes(
@@ -892,16 +1102,25 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
               ).ok
             }
             onNodeClick={(_e, node) => {
+              setWireMenu(null);
               onSelectEdge(null);
               onSelectNode(node.id);
             }}
             onEdgeClick={(_e, edge) => {
+              setWireMenu(null);
               onSelectNode(null);
               onSelectEdge(edge.id);
             }}
             onPaneClick={() => {
+              setWireMenu(null);
               onSelectNode(null);
               onSelectEdge(null);
+            }}
+            onMoveStart={() => {
+              if (wireMenu) setWireMenu(null);
+            }}
+            onNodeDragStart={() => {
+              if (wireMenu) setWireMenu(null);
             }}
             deleteKeyCode={null}
             fitView
@@ -910,6 +1129,7 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
             style={{ backgroundColor: '#FFFFFF' }}
             className="bg-white"
           >
+            <WireDropBridge converterRef={screenToFlowRef} />
             <AutoFitHandler
               nodeIdsKey={graph.nodes.map((n) => n.id).join(',')}
               showLibrary={showLibrary}
@@ -922,6 +1142,149 @@ export const NodeFlowEditor: React.FC<NodeFlowEditorProps> = ({
             />
           </ReactFlow>
         </ReactFlowProvider>
+
+        {/* Smart Wire-Drop Next-Block Suggestions Popover */}
+        {wireMenu && wireSourceNode && (
+          <div
+            style={{ left: wireMenu.screenX, top: wireMenu.screenY }}
+            onMouseDown={(e) => e.stopPropagation()}
+            className="absolute z-30 w-[286px] max-h-[330px] flex flex-col bg-white border border-[#C7E0F4] rounded-md shadow-xl overflow-hidden"
+          >
+            <div className="px-2.5 py-2 bg-[#EFF6FC] border-b border-[#C7E0F4] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#005A9E]">
+                  <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#0078D4]" />
+                  <span className="truncate">Next Block Suggestion</span>
+                </div>
+                <div className="text-[10px] text-[#323130] truncate">
+                  From: <span className="font-semibold">{wireSourceNode.data.title}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWireMenu(null)}
+                className="p-0.5 rounded hover:bg-[#C7E0F4]/60 text-[#005A9E] shrink-0"
+                title="Close (Esc)"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="px-2 py-1.5 border-b border-[#EDEBE9] bg-[#FAF9F8]">
+              <div className="relative">
+                <Search className="w-3 h-3 text-[#605E5C] absolute left-2 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={wireMenuSearch}
+                  onChange={(e) => {
+                    setWireMenuSearch(e.target.value);
+                    setWireMenuIndex(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setWireMenuIndex((i) =>
+                        wireSuggestions.length === 0 ? 0 : (i + 1) % wireSuggestions.length,
+                      );
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setWireMenuIndex((i) =>
+                        wireSuggestions.length === 0
+                          ? 0
+                          : (i - 1 + wireSuggestions.length) % wireSuggestions.length,
+                      );
+                    } else if (e.key === 'Enter' && wireSuggestions[wireMenuIndex]) {
+                      e.preventDefault();
+                      handleSpawnSuggestedNode(wireSuggestions[wireMenuIndex]);
+                    }
+                  }}
+                  placeholder="Filter compatible blocks..."
+                  className="w-full pl-6 pr-2 py-1 text-[11px] bg-white border border-[#D2D0CE] rounded focus:outline-none focus:border-[#0078D4]"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
+              {wireSuggestions.length === 0 ? (
+                <div className="px-2 py-4 text-center text-[11px] text-[#605E5C]">
+                  No compatible block matches &ldquo;{wireMenuSearch}&rdquo;
+                </div>
+              ) : (
+                wireSuggestions.map((item, idx) => {
+                  const prev = wireSuggestions[idx - 1];
+                  const showRecHeader = idx === 0 && item.recommended;
+                  const showOtherHeader =
+                    !item.recommended && (idx === 0 || prev?.recommended);
+                  const signalColor = EDGE_SIGNAL_COLORS[item.signalType] || '#0078D4';
+                  const isActive = idx === wireMenuIndex;
+                  return (
+                    <React.Fragment key={item.kind}>
+                      {showRecHeader && (
+                        <div className="px-1.5 pt-0.5 pb-0.5 text-[9px] font-semibold uppercase tracking-wider text-[#005A9E]">
+                          Recommended Next
+                        </div>
+                      )}
+                      {showOtherHeader && (
+                        <div className="px-1.5 pt-1.5 pb-0.5 text-[9px] font-semibold uppercase tracking-wider text-[#605E5C] border-t border-[#EDEBE9] mt-1">
+                          Other Compatible
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onMouseEnter={() => setWireMenuIndex(idx)}
+                        onClick={() => handleSpawnSuggestedNode(item)}
+                        className={`w-full text-left px-2 py-1.5 rounded border transition-colors ${
+                          item.dataCompatWarning
+                            ? isActive
+                              ? 'bg-[#FFF4CE] border-[#E6C257]'
+                              : 'bg-[#FFFDF5] border-[#F3D878]/60 hover:bg-[#FFF4CE]'
+                            : isActive
+                              ? 'bg-[#EFF6FC] border-[#0078D4]'
+                              : 'bg-white border-transparent hover:bg-[#FAF9F8] hover:border-[#E1DFDD]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {getNodeIcon(item.kind)}
+                            <span className="text-[11px] font-semibold text-[#201F1E] truncate">
+                              {item.title}
+                            </span>
+                          </div>
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[9px] font-semibold shrink-0 border"
+                            style={{
+                              color: signalColor,
+                              borderColor: `${signalColor}44`,
+                              backgroundColor: `${signalColor}12`,
+                            }}
+                          >
+                            {item.signalLabel}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-[#605E5C] leading-snug line-clamp-2">
+                          {item.dataCompatWarning ? (
+                            <span className="text-[#7A5300] flex items-start gap-1">
+                              <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                              <span>{item.dataCompatWarning}</span>
+                            </span>
+                          ) : (
+                            item.reason
+                          )}
+                        </div>
+                        {item.alreadyInGraph && (
+                          <div className="mt-0.5 text-[9px] text-[#8A8886]">
+                            Already on canvas · click to add another instance
+                          </div>
+                        )}
+                      </button>
+                    </React.Fragment>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
